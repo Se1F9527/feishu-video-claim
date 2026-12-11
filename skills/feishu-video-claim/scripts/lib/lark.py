@@ -136,6 +136,16 @@ def resolve_url(url: str) -> tuple[str, str] | None:
     return str(base_token), str(table_id)
 
 
+def current_user() -> dict[str, str]:
+    """取当前授权用户的信息（含 open_id），人员字段写入需要它。"""
+    data = run_json(["api", "GET", "/open-apis/authen/v1/user_info", "--as", "user"], timeout=60)
+    body = (data or {}).get("data") or {}
+    return {
+        "open_id": str(body.get("open_id") or ""),
+        "name": str(body.get("name") or ""),
+    }
+
+
 def list_fields(base_token: str, table_id: str) -> list[dict[str, Any]]:
     data = run_json(
         [

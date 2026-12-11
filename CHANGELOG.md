@@ -13,6 +13,8 @@
 
 ### 变更
 
+- `claim` 改为复用 Range 测时长（零下载），并新增 `--count N` 显式指定写入条数；
+  写入目标改为**人员字段** `[{"id": open_id}]`，写前复核三字段全空、写后按 open_id 回读。
 - 配置默认值按真实表格校准：`标注员`（人员字段）、`标注时间`、`标注状态`、`文本`。
 - `init` 支持知识库链接：自己解析不出 token 时回退到 `base +url-resolve`。
 - `list_records` 支持服务端 `--filter-json` 下推，并新增 `max_pages`，避免 limit 很小时反复翻页。

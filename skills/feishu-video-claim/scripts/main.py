@@ -531,45 +531,51 @@ def select_targets(
     return chosen[:cap]
 
 
-def print_plan(chosen: list[dict], cfg: dict) -> None:
+def print_plan(chosen: list[dict], cfg: dict, open_id: str) -> None:
     say("")
     say("== 待写入清单 ==")
-    for item in chosen:
-        say(f"  {item['label']}｜{item['duration']}s｜{item['attachment']}")
-    say(f"共 {len(chosen)} 条，姓名「{cfg['claim_name']}」")
+    for index, item in enumerate(chosen, start=1):
+        say(f"  {index}. {item['duration']}s｜{item['size_mb']}MB｜{item['label']}")
+    say(f"共 {len(chosen)} 条")
+    say(f"姓名「{cfg['claim_name']}」　open_id {open_id or '（未取到）'}")
 
 
 def cmd_claim(args: argparse.Namespace) -> int:
+    """按时长取前 N 条，复核三字段仍为空后写入人员字段。默认只预演。"""
     cfg = config.load()
     if config.missing_required(cfg):
         say(f"配置不完整，缺少：{', '.join(config.missing_required(cfg))}")
         return 1
 
-    mode = args.mode or cfg["mode"]
-    low = args.min_seconds if args.min_seconds is not None else cfg["min_seconds"]
-    high = args.max_seconds if args.max_seconds is not None else cfg["max_seconds"]
-    top_n = args.top_n if args.top_n is not None else cfg["top_n"]
-    cap = args.limit if args.limit is not None else cfg["max_claims_per_run"]
+    count = args.count if args.count is not None else cfg["max_claims_per_run"]
+    condition_text = "标注员为空" if args.any_state else "标注员/标注时间/标注状态都为空"
 
     while True:
-        say("正在读取未标注记录并测量时长…")
-        targets = collect_targets(cfg, refresh=args.refresh)
-        chosen = select_targets(targets, mode, low, high, top_n, cap)
-        write_report(targets, "duration_stats.csv")
+        say(f"正在读取记录并测时长（只读，不下载视频）…")
+        candidates, empty_rows = load_candidates(cfg, any_state=args.any_state, refresh=args.refresh)
+        ok = sorted([c for c in candidates if c["duration"] is not None], key=lambda c: c["duration"])
+        if args.max_seconds is not None:
+            ok = [c for c in ok if c["duration"] <= args.max_seconds]
+        say(f"{condition_text}：有视频 {len(candidates)} 条（无附件 {len(empty_rows)} 条），可排序 {len(ok)} 条")
 
-        if not chosen:
-            say("没有符合条件的记录。可用 stats 先看时长分布，再调整阈值或模式。")
+        if not ok:
+            say("没有可写入的记录。先跑 durations 看看分布。")
             return 0
 
-        print_plan(chosen, cfg)
+        chosen = ok[:count]
+        open_id = cfg.get("open_id") or lark.current_user().get("open_id", "")
+        print_plan(chosen, cfg, open_id)
 
         if not args.yes:
-            write_report(chosen, "candidates.csv")
             say("")
-            say("预演结束：没有写入任何单元格。确认无误后加 --yes 执行。")
+            say(f"预演结束：没有写入任何单元格。用 --count N 指定条数，确认后加 --yes 执行。")
             return 0
 
-        result = apply_claims(cfg, chosen)
+        if not open_id:
+            say("取不到你的 open_id，无法写入人员字段。请先跑一次 probe 或检查授权。")
+            return 1
+
+        result = apply_claims(cfg, chosen, open_id)
         say("")
         say(f"成功 {result['ok']} 条，跳过 {len(result['skipped'])} 条，失败 {len(result['failed'])} 条")
         for row in result["skipped"]:
@@ -585,12 +591,13 @@ def cmd_claim(args: argparse.Namespace) -> int:
         time.sleep(args.watch)
 
 
-def apply_claims(cfg: dict, chosen: list[dict]) -> dict:
+def apply_claims(cfg: dict, chosen: list[dict], open_id: str) -> dict:
     base_token, table_id = cfg["base_token"], cfg["table_id"]
     field = cfg["field_annotator"]
     name = cfg["claim_name"]
+    guard_fields = [f for f in (field, cfg.get("field_time"), cfg.get("field_status")) if f]
 
-    current = lark.get_records(base_token, table_id, [row["record_id"] for row in chosen], [field])
+    current = lark.get_records(base_token, table_id, [row["record_id"] for row in chosen], guard_fields)
 
     updates: dict[str, dict] = {}
     skipped: list[dict] = []
@@ -609,9 +616,14 @@ def apply_claims(cfg: dict, chosen: list[dict]) -> dict:
                 }
             )
             continue
-        existing = lark.cell_text(cells.get(field))
-        if existing:
-            skipped.append({**row, "reason": f"已被占用：{existing}"})
+
+        # 三个字段任一非空都视为已被处理，绝不覆盖
+        occupied = [
+            f"{key}={lark.cell_text(cells.get(key))}" for key in guard_fields if lark.cell_text(cells.get(key))
+        ]
+        if occupied:
+            reason = "已被占用：" + "／".join(occupied)
+            skipped.append({**row, "reason": reason})
             log_event(
                 {
                     "ts": now_iso(),
@@ -619,19 +631,19 @@ def apply_claims(cfg: dict, chosen: list[dict]) -> dict:
                     "record_id": row["record_id"],
                     "label": row["label"],
                     "duration": row["duration"],
-                    "reason": f"已被占用：{existing}",
+                    "reason": reason,
                 }
             )
             continue
-        updates[row["record_id"]] = {field: name}
+        updates[row["record_id"]] = {field: [{"id": open_id}]}
 
     failed: list[dict] = []
     if updates:
         try:
             lark.update_records(base_token, table_id, updates)
         except lark.LarkError as exc:
-            say(f"批量写入失败：{exc}")
-            failed = [{**row, "reason": f"批量写入失败：{exc}"} for row in chosen if row["record_id"] in updates]
+            say(f"批量写入失败：{lark.brief_error(exc)}")
+            failed = [{**row, "reason": "批量写入失败"} for row in chosen if row["record_id"] in updates]
             for row in failed:
                 # 批量接口整体失败时无法确定哪些已落库，记下来供事后核对
                 log_event(
@@ -657,8 +669,13 @@ def apply_claims(cfg: dict, chosen: list[dict]) -> dict:
     by_id = {row["record_id"]: row for row in chosen}
     for record_id in updates:
         row = by_id[record_id]
-        actual = lark.cell_text((verified.get(record_id) or {}).get(field))
-        if actual == name:
+        raw = (verified.get(record_id) or {}).get(field)
+        actual_ids = {
+            str(item.get("id"))
+            for item in (raw if isinstance(raw, list) else [])
+            if isinstance(item, dict) and item.get("id")
+        }
+        if open_id in actual_ids:
             ok_count += 1
             log_event(
                 {
@@ -668,12 +685,13 @@ def apply_claims(cfg: dict, chosen: list[dict]) -> dict:
                     "label": row["label"],
                     "duration": row["duration"],
                     "name": name,
-                    "old_value": "",
+                    "open_id": open_id,
                     "verified": True,
                 }
             )
         else:
-            failed.append({**row, "reason": f"回读不一致：{actual or '（空）'}"})
+            actual = lark.cell_text(raw) or "（空）"
+            failed.append({**row, "reason": f"回读不一致：{actual}"})
             log_event(
                 {
                     "ts": now_iso(),
@@ -682,7 +700,7 @@ def apply_claims(cfg: dict, chosen: list[dict]) -> dict:
                     "label": row["label"],
                     "duration": row["duration"],
                     "name": name,
-                    "reason": f"回读不一致：{actual or '（空）'}",
+                    "reason": f"回读不一致：{actual}",
                 }
             )
 
@@ -773,6 +791,66 @@ def cmd_rollback(args: argparse.Namespace) -> int:
     return 0
 
 
+def load_candidates(cfg: dict, any_state: bool = False, refresh: bool = False) -> tuple[list[dict], list[str]]:
+    """筛出目标记录并测时长（Range 只读，不下载视频）。返回 (候选列表, 无附件标识列表)。"""
+    base_token, table_id = cfg["base_token"], cfg["table_id"]
+    annotator = cfg["field_annotator"]
+    time_field = cfg.get("field_time")
+    status_field = cfg.get("field_status")
+
+    conditions = [[annotator, "empty"]]
+    if not any_state:
+        if time_field:
+            conditions.append([time_field, "empty"])
+        if status_field:
+            conditions.append([status_field, "empty"])
+
+    wanted = [cfg["field_video"], annotator, cfg["field_id"]]
+    for extra in (time_field, status_field):
+        if extra and extra not in wanted:
+            wanted.append(extra)
+
+    rows = lark.list_records(
+        base_token, table_id, wanted, filter_json={"logic": "and", "conditions": conditions}
+    )
+
+    cache = config.load_cache()
+    candidates: list[dict] = []
+    empty_rows: list[str] = []
+    for row in rows:
+        fields = row["fields"]
+        files = lark.attachments(fields.get(cfg["field_video"]))
+        label = lark.cell_text(fields.get(cfg["field_id"])) or row["record_id"]
+        if not files:
+            empty_rows.append(label)
+            continue
+
+        item = {
+            "record_id": row["record_id"],
+            "label": label,
+            "file_token": files[0]["file_token"],
+            "size": files[0].get("size", 0),
+            "size_mb": round(files[0].get("size", 0) / 1024 / 1024, 1),
+            "duration": None,
+            "how": "",
+        }
+
+        key = f"{item['record_id']}:{item['file_token']}"
+        cached = cache.get(key)
+        if cached and not refresh:
+            item["duration"] = cached.get("duration")
+            item["how"] = cached.get("how", "缓存")
+        else:
+            seconds, how = media.duration_seconds(item["file_token"], table_id, item["size"])
+            item["duration"] = seconds
+            item["how"] = how
+            cache[key] = {"duration": seconds, "how": how, "name": item["label"]}
+        candidates.append(item)
+
+    config.save_cache(cache)
+    return candidates, empty_rows
+
+
 # --------------------------------------------------------------------------- durations
 
 
@@ -786,74 +864,21 @@ def cmd_durations(args: argparse.Namespace) -> int:
         say(f"配置不完整，缺少：{', '.join(config.missing_required(cfg))}")
         return 1
 
-    base_token, table_id = cfg["base_token"], cfg["table_id"]
-    annotator = cfg["field_annotator"]
-    time_field = cfg.get("field_time")
-    status_field = cfg.get("field_status")
-
-    conditions = [[annotator, "empty"]]
-    if not args.any_state:
-        if time_field:
-            conditions.append([time_field, "empty"])
-        if status_field:
-            conditions.append([status_field, "empty"])
-
-    wanted = [cfg["field_video"], annotator, cfg["field_id"]]
-    for extra in (time_field, status_field):
-        if extra and extra not in wanted:
-            wanted.append(extra)
-
-    say("正在读取记录（只读）…")
-    rows = lark.list_records(
-        base_token, table_id, wanted, filter_json={"logic": "and", "conditions": conditions}
-    )
     condition_text = "标注员为空" if args.any_state else "标注员/标注时间/标注状态都为空"
-    say(f"{condition_text}：{len(rows)} 条")
+    say("正在读取记录并测时长（只读，不下载视频）…")
+    candidates, empty_rows = load_candidates(cfg, any_state=args.any_state, refresh=args.refresh)
+    say(f"{condition_text}：有视频附件 {len(candidates)} 条｜无附件 {len(empty_rows)} 条")
 
-    candidates = []
-    empty_rows = []
-    for row in rows:
-        fields = row["fields"]
-        files = lark.attachments(fields.get(cfg["field_video"]))
-        label = lark.cell_text(fields.get(cfg["field_id"])) or row["record_id"]
-        if not files:
-            empty_rows.append(label)
-            continue
-        candidates.append(
-            {
-                "record_id": row["record_id"],
-                "label": label,
-                "file_token": files[0]["file_token"],
-                "size": files[0].get("size", 0),
-                "size_mb": round(files[0].get("size", 0) / 1024 / 1024, 1),
-            }
-        )
-
-    say(f"有视频附件：{len(candidates)} 条｜无附件：{len(empty_rows)} 条")
-
-    cache = config.load_cache()
-    measured = []
+    measured = candidates
     if args.limit:
-        candidates = sorted(candidates, key=lambda item: item["size"])[: args.limit]
-        say(f"按体积升序只测前 {len(candidates)} 条")
-    for index, item in enumerate(candidates, start=1):
-        key = f"{item['record_id']}:{item['file_token']}"
-        cached = cache.get(key)
-        if cached and not args.refresh:
-            item["duration"] = cached.get("duration")
-            item["how"] = cached.get("how", "缓存")
-        else:
-            seconds, how = media.duration_seconds(item["file_token"], table_id, item["size"])
-            item["duration"] = seconds
-            item["how"] = how
-            cache[key] = {"duration": seconds, "how": how, "name": item["label"]}
+        measured = sorted(candidates, key=lambda item: item["size"])[: args.limit]
+        say(f"按体积升序只测前 {len(measured)} 条")
+
+    for index, item in enumerate(measured, start=1):
         say(
-            f"  {index:>2}/{len(candidates)}  {item['size_mb']:>6}MB  "
+            f"  {index:>2}/{len(measured)}  {item['size_mb']:>6}MB  "
             f"{('%.2fs' % item['duration']) if item['duration'] else '—':>8}  {item['label']}"
         )
-        measured.append(item)
-
-    config.save_cache(cache)
 
     ok = sorted([i for i in measured if i["duration"] is not None], key=lambda i: i["duration"])
     report = config.ensure_dirs()["reports"] / "durations.csv"
@@ -866,7 +891,7 @@ def cmd_durations(args: argparse.Namespace) -> int:
             )
 
     say("")
-    say(f"== 按时长升序（{len(ok)}/{len(candidates)} 条测出）==")
+    say(f"== 按时长升序（{len(ok)}/{len(measured)} 条测出）==")
     for index, item in enumerate(ok, start=1):
         say(f"  {index:>2}. {item['duration']:>6}s  {item['size_mb']:>7}MB  {item['label']}")
     say("")
@@ -922,14 +947,12 @@ def build_parser() -> argparse.ArgumentParser:
     stats.add_argument("--limit", type=int, help="只测体积最小的 N 条（省流量）")
     stats.set_defaults(func=cmd_stats)
 
-    claim = sub.add_parser("claim", help="筛选并回写姓名（默认只预演）")
-    claim.add_argument("--mode", choices=["range", "shortest"], help="筛选模式")
-    claim.add_argument("--min", dest="min_seconds", type=float, help="最小时长（shortest 模式下作为地板）")
-    claim.add_argument("--max", dest="max_seconds", type=float, help="最大时长（range 模式生效）")
-    claim.add_argument("--top-n", dest="top_n", type=int, help="shortest 模式取几条")
-    claim.add_argument("--limit", type=int, help="本轮最多写几条")
+    claim = sub.add_parser("claim", help="按时长取前 N 条写入人员字段（默认只预演）")
+    claim.add_argument("--count", type=int, help="要写几条（按升序取前 N 条）")
+    claim.add_argument("--max", dest="max_seconds", type=float, help="只考虑 N 秒以内的")
+    claim.add_argument("--any-state", action="store_true", help="放宽为只按标注员为空筛选")
     claim.add_argument("--yes", action="store_true", help="真正写入（不加则只预演）")
-    claim.add_argument("--refresh", action="store_true", help="忽略缓存，重新下载测量")
+    claim.add_argument("--refresh", action="store_true", help="忽略缓存重新读取时长")
     claim.add_argument("--watch", type=int, help="每 N 秒重复一轮")
     claim.set_defaults(func=cmd_claim)
 
