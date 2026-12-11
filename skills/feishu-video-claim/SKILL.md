@@ -84,6 +84,12 @@ PowerShell 下路径要加引号。五个动作：`init`、`probe`、`stats`、`
 - `logs/claim_YYYYMMDD.log`：JSONL 日志，`rollback` 依赖它；
 - `cache.json`：已测过的时长缓存，避免重复下载。
 
+## 接口不可用时
+
+若 `probe` 或授权阶段报「权限被组织安全策略限制」（错误码 21001），说明企业禁止第三方应用访问多维表格，
+继续重试没有意义。此时告知用户改走仓库里的油猴脚本 `userscript/feishu-video-claim.user.js`，
+不要反复让用户扫码。
+
 ## 常见问题
 
 - **一条都没命中**：先 `stats` 看真实分布，再用 `--min/--max` 试算或改用 `--mode shortest`。
