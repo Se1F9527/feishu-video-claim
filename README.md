@@ -33,6 +33,7 @@
 python $SKILL durations              # 三字段全空的记录，按时长升序
 python $SKILL durations --max 10     # 额外列出 10 秒内的
 python $SKILL durations --limit 10   # 只测体积最小的 10 条
+python $SKILL durations --row-start 100 --row-end 5000   # 只看第 100–5000 行
 ```
 
 ## 依赖
@@ -79,11 +80,12 @@ skill 目录自带脚本，复制过去就能用，不需要额外安装或构�
 
 ```bash
 git clone https://github.com/Se1F9527/feishu-video-claim.git
-mkdir -p ~/.trae-cn/plugins/local/feishu-video-pick/0.6.0
-cp -r feishu-video-claim/* ~/.trae-cn/plugins/local/feishu-video-pick/0.6.0/
+mkdir -p ~/.trae-cn/plugins/local/feishu-video-pick/0.6.2
+cp -r feishu-video-claim/* ~/.trae-cn/plugins/local/feishu-video-pick/0.6.2/
 ```
 
-Windows 下目标路径是 `C:\Users\<你>\.trae-cn\plugins\local\feishu-video-pick\0.6.0\`。
+Windows 下目标路径是 `C:\Users\<你>\.trae-cn\plugins\local\feishu-video-pick\0.6.2\`。
+升级时换成新版本号的目录，旧版本目录删掉，避免同一技能被注册两次。
 
 **完全退出客户端再启动**（不是关窗口，插件只在启动时扫描）。
 
@@ -174,12 +176,30 @@ python $SKILL durations                      # 三字段全空 → 按时长升�
 python $SKILL claim --count 5                 # 预演：列前 5 条，不写表
 python $SKILL claim --count 5 --yes           # 确认写入
 python $SKILL claim --count 3 --max 10 --yes  # 只拿 10 秒内的前 3 条
+python $SKILL claim --count 5 --row-start 100 --row-end 5000 --max 10   # 只在第 100–5000 行里挑
 python $SKILL rollback                        # 预演撤回
 python $SKILL rollback --yes
 ```
 
 Windows PowerShell 下把 `$SKILL` 换成完整路径并加引号，例如
 `python "skills\feishu-video-pick\scripts\main.py" durations`。
+
+### 只看某几行（--row-start / --row-end）
+
+表很大、只想看一段时，用行范围先缩小搜索范围，再叠 `--max` 筛时长：
+
+```bash
+python $SKILL durations --row-start 100 --row-end 5000 --max 10   # 第 100–5000 行里 10 秒内的
+python $SKILL claim --count 3 --row-start 100 --row-end 5000 --max 10        # 预演
+python $SKILL claim --count 3 --row-start 100 --row-end 5000 --max 10 --yes  # 写入
+```
+
+- 行号从 **1** 起、**含两端**；只给 `--row-start` 表示到末尾，只给 `--row-end` 表示从第 1 行开始。
+- 按**数据表当前顺序**计数，等价于「未排序视图中从左侧数第几行」。界面手动排过序或开过筛选时，
+  显示的序号会和它对不上，先取消排序/筛选再核对。
+- 指定区间时脚本会先拉全表再在区间内判空，比服务端筛选慢一点（万行级十几秒）。
+- 区间只缩小范围，**不改变**「只处理三字段全空记录」这条红线。
+- 运行首行会打印实际区间，例如 `行范围：第 100–5000 条（全表 13449 条）`，可据此复核。
 
 ## 安全设计
 

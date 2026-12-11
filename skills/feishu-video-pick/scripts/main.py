@@ -310,7 +310,13 @@ def cmd_claim(args: argparse.Namespace) -> int:
 
     while True:
         say(f"正在读取记录并测时长（只读，不下载视频）…")
-        candidates, empty_rows = load_candidates(cfg, any_state=args.any_state, refresh=args.refresh)
+        candidates, empty_rows = load_candidates(
+            cfg,
+            any_state=args.any_state,
+            refresh=args.refresh,
+            row_start=args.row_start,
+            row_end=args.row_end,
+        )
         ok = sorted([c for c in candidates if c["duration"] is not None], key=lambda c: c["duration"])
         if args.max_seconds is not None:
             ok = [c for c in ok if c["duration"] <= args.max_seconds]
@@ -581,8 +587,19 @@ def cmd_rollback(args: argparse.Namespace) -> int:
     return 0
 
 
-def load_candidates(cfg: dict, any_state: bool = False, refresh: bool = False) -> tuple[list[dict], list[str]]:
-    """筛出目标记录并测时长（Range 只读，不下载视频）。返回 (候选列表, 无附件标识列表)。"""
+def load_candidates(
+    cfg: dict,
+    any_state: bool = False,
+    refresh: bool = False,
+    row_start: int | None = None,
+    row_end: int | None = None,
+) -> tuple[list[dict], list[str]]:
+    """筛出目标记录并测时长（Range 只读，不下载视频）。返回 (候选列表, 无附件标识列表)。
+
+    row_start / row_end 按**数据表当前顺序**的第 N–M 条截取（1 起，含两端）。
+    飞书接口不返回界面行号，这里用服务端返回顺序，等价于「未排序视图的左侧行号」。
+    指定区间时需要拉全表再本地判空，未指定时走服务端筛选（更快）。
+    """
     base_token, table_id = cfg["base_token"], cfg["table_id"]
     annotator = cfg["field_annotator"]
     time_field = cfg.get("field_time")
@@ -600,9 +617,29 @@ def load_candidates(cfg: dict, any_state: bool = False, refresh: bool = False) -
         if extra and extra not in wanted:
             wanted.append(extra)
 
-    rows = lark.list_records(
-        base_token, table_id, wanted, filter_json={"logic": "and", "conditions": conditions}
-    )
+    if row_start or row_end:
+        # 全表按顺序取区间，再在区间内判空
+        all_rows = lark.list_records(base_token, table_id, wanted)
+        start = max(0, (row_start or 1) - 1)
+        end = row_end if row_end else len(all_rows)
+        window = all_rows[start:end]
+        say(f"行范围：第 {start + 1}–{min(end, len(all_rows))} 条（全表 {len(all_rows)} 条）")
+
+        rows = []
+        for row in window:
+            fields = row["fields"]
+            if lark.cell_text(fields.get(annotator)):
+                continue
+            if not any_state:
+                if time_field and lark.cell_text(fields.get(time_field)):
+                    continue
+                if status_field and lark.cell_text(fields.get(status_field)):
+                    continue
+            rows.append(row)
+    else:
+        rows = lark.list_records(
+            base_token, table_id, wanted, filter_json={"logic": "and", "conditions": conditions}
+        )
 
     cache = config.load_cache()
     candidates: list[dict] = []
@@ -656,7 +693,13 @@ def cmd_durations(args: argparse.Namespace) -> int:
 
     condition_text = "标注员为空" if args.any_state else "标注员/标注时间/标注状态都为空"
     say("正在读取记录并测时长（只读，不下载视频）…")
-    candidates, empty_rows = load_candidates(cfg, any_state=args.any_state, refresh=args.refresh)
+    candidates, empty_rows = load_candidates(
+        cfg,
+        any_state=args.any_state,
+        refresh=args.refresh,
+        row_start=args.row_start,
+        row_end=args.row_end,
+    )
     say(f"{condition_text}：有视频附件 {len(candidates)} 条｜无附件 {len(empty_rows)} 条")
 
     measured = candidates
@@ -719,6 +762,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     durations = sub.add_parser("durations", help="列出三字段全空的记录并测时长（只读，不下载视频）")
     durations.add_argument("--any-state", action="store_true", help="只按标注员为空筛选")
+    durations.add_argument("--row-start", type=int, help="只看第 N 条起（按数据表顺序，1 起）")
+    durations.add_argument("--row-end", type=int, help="只看第 M 条止（含）")
     durations.add_argument("--limit", type=int, help="只测体积最小的 N 条")
     durations.add_argument("--max", dest="max_seconds", type=float, help="额外列出时长不超过 N 秒的")
     durations.add_argument("--refresh", action="store_true", help="忽略缓存重新读取")
@@ -731,6 +776,8 @@ def build_parser() -> argparse.ArgumentParser:
     claim.add_argument("--count", type=int, help="要写几条（按升序取前 N 条）")
     claim.add_argument("--max", dest="max_seconds", type=float, help="只考虑 N 秒以内的")
     claim.add_argument("--any-state", action="store_true", help="放宽为只按标注员为空筛选")
+    claim.add_argument("--row-start", type=int, help="只看第 N 条起（按数据表顺序，1 起）")
+    claim.add_argument("--row-end", type=int, help="只看第 M 条止（含）")
     claim.add_argument("--yes", action="store_true", help="真正写入（不加则只预演）")
     claim.add_argument("--refresh", action="store_true", help="忽略缓存重新读取时长")
     claim.add_argument("--watch", type=int, help="每 N 秒重复一轮")
