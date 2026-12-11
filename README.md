@@ -84,6 +84,34 @@ Range 读视频头尾依赖环境变量 `LARKSUITE_CLI_USER_ACCESS_TOKEN`，由�
 | 插件 | 支持插件清单的客户端（如 Trae） | 整个仓库 |
 | 纯命令行 | 不需要 AI 参与 | `skills/feishu-video-pick/scripts/` |
 
+### 方式零：一条命令安装（推荐给他人分发）
+
+仓库自带安装脚本，会把文件复制到对应目录并立刻自检能否运行：
+
+```powershell
+# Windows（PowerShell）
+git clone https://github.com/Se1F9527/feishu-video-claim.git
+cd feishu-video-claim
+powershell -ExecutionPolicy Bypass -File install.ps1              # 技能包（默认）
+powershell -ExecutionPolicy Bypass -File install.ps1 -Plugin      # 本地插件形态
+```
+
+```bash
+# macOS / Linux
+git clone https://github.com/Se1F9527/feishu-video-claim.git
+cd feishu-video-claim
+./install.sh              # 技能包（默认）
+./install.sh --plugin     # 本地插件形态
+```
+
+- 也支持 `-Target <目录>` / `--target <目录>` 指定技能目录；
+- Windows 下双击 `install.cmd` 等同默认安装；
+- 只复制文件、不删除任何东西，可重复执行（覆盖同名文件）；
+- 脚本会检查 Python 3.9+、提示 `lark-cli` 是否在 PATH，并运行一次 `--help` 自检；
+- 装完仍需**每人自己**做两件事：授权飞书插件、用自己的表格地址跑一次 `init`（见下）。
+
+安装完成后重启客户端，然后直接说「飞书那批标注任务，空着的视频都多长」即可触发技能。
+
 ### 方式一：作为技能包（最通用，推荐）
 
 技能的核心是 `skills/feishu-video-pick/SKILL.md`，遵循通用的 Agent Skills 格式（YAML frontmatter
@@ -110,12 +138,14 @@ skill 目录自带脚本，复制过去就能用，不需要额外安装或构�
 
 ```bash
 git clone https://github.com/Se1F9527/feishu-video-claim.git
-mkdir -p ~/.trae-cn/plugins/local/feishu-video-pick/0.7.0
-cp -r feishu-video-claim/* ~/.trae-cn/plugins/local/feishu-video-pick/0.7.0/
+VERSION=$(grep -m1 '"version"' feishu-video-claim/.trae-plugin/plugin.json | sed -E 's/.*"([0-9.]+)".*/\1/')
+mkdir -p ~/.trae-cn/plugins/local/feishu-video-pick/$VERSION
+cp -r feishu-video-claim/* ~/.trae-cn/plugins/local/feishu-video-pick/$VERSION/
 ```
 
-Windows 下目标路径是 `C:\Users\<你>\.trae-cn\plugins\local\feishu-video-pick\0.7.0\`。
+Windows 下目标路径是 `C:\Users\<你>\.trae-cn\plugins\local\feishu-video-pick\<版本>\`。
 升级时换成新版本号的目录，旧版本目录删掉，避免同一技能被注册两次。
+（用 `install.ps1 -Plugin` / `install.sh --plugin` 会自动按版本号建目录。）
 
 **完全退出客户端再启动**（不是关窗口，插件只在启动时扫描）。
 
@@ -227,7 +257,7 @@ python $SKILL claim --count 3 --row-start 100 --row-end 5000 --max 10 --yes  # �
 - 行号从 **1** 起、**含两端**；只给 `--row-start` 表示到末尾，只给 `--row-end` 表示从第 1 行开始。
 - 按**数据表当前顺序**计数，等价于「未排序视图中从左侧数第几行」。界面手动排过序或开过筛选时，
   显示的序号会和它对不上，先取消排序/筛选再核对。
-- 指定区间时脚本会先拉全表再在区间内判空，比服务端筛选慢一点（万行级十几秒）。
+- 指定区间时脚本读到区间末尾就停（`--row-end 5000` 不会拉全表），再在区间内判空。
 - 区间只缩小范围，**不改变**「只处理三字段全空记录」这条红线。
 - 运行首行会打印实际区间，例如 `行范围：第 100–5000 条（全表 13449 条）`，可据此复核。
 
@@ -249,6 +279,9 @@ python $SKILL claim --count 3 --row-start 100 --row-end 5000 --max 10 --yes  # �
 ## 目录结构
 
 ```
+install.ps1                       一键安装（Windows，技能包 / -Plugin 插件）
+install.sh                        一键安装（macOS / Linux，--plugin 插件）
+install.cmd                       Windows 双击入口
 .trae-plugin/plugin.json          插件清单（客户端相关，方式二才需要）
 skills/feishu-video-pick/        技能本体（与客户端无关，方式一/三只需要这一层）
   SKILL.md                        触发词、意图映射、执行规程

@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## 0.7.1
+
+### 新增
+
+- **一键安装脚本**：`install.ps1`、`install.sh`、`install.cmd`。
+  - 默认装成技能包（`~/.trae-cn/skills/feishu-video-pick`），`-Plugin` / `--plugin` 装成本地插件（按版本号建目录）；
+  - 支持 `-Target` / `--target` 指定技能目录；
+  - 自动检查 Python 3.9+、提示 `lark-cli` 是否在 PATH，装完运行一次 `--help` 自检；
+  - 只复制文件、不删除任何东西，可重复执行。
+- README 新增「方式零：一条命令安装」，说明分发给他人的步骤与接收方仍需自己完成的两件事
+  （授权飞书插件、用自己的表格地址跑 `init`）。
+
 ## 0.7.0
 
 ### 新增与优化
