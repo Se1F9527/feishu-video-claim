@@ -72,19 +72,29 @@ cp -r feishu-video-claim/skills/feishu-video-pick ~/.trae-cn/skills/   # 换成�
 
 skill 目录自带脚本，复制过去就能用，不需要额外安装或构建。
 
-### 方式二：作为插件
+### 方式二：作为本地插件（已验证）
 
 仓库根目录的 `.trae-plugin/plugin.json` 是插件清单，声明名称、版本、图标与 `skills` 入口。
-支持该清单格式的客户端，把整个仓库按它约定的插件目录结构放进去即可，例如 Trae：
+把整个仓库复制到本地插件目录，按 `<来源>/<插件名>/<版本>/` 组织，例如 Trae：
 
+```bash
+git clone https://github.com/Se1F9527/feishu-video-claim.git
+mkdir -p ~/.trae-cn/plugins/local/feishu-video-pick/0.6.0
+cp -r feishu-video-claim/* ~/.trae-cn/plugins/local/feishu-video-pick/0.6.0/
 ```
-~/.trae-cn/plugins/<registry>/feishu-video-pick/0.5.0/
-```
 
-重启客户端后，插件通过清单注册内置技能，不必再单独复制 skill 文件夹。
+Windows 下目标路径是 `C:\Users\<你>\.trae-cn\plugins\local\feishu-video-pick\0.6.0\`。
 
-清单文件名与目录层级是客户端相关的。换到别的客户端时，优先用方式一；若对方也支持插件打包，
-只需按它的规范补一份对应清单，`SKILL.md` 与 `scripts/` 可原样复用。
+**完全退出客户端再启动**（不是关窗口，插件只在启动时扫描）。
+
+> **实测说明**：Trae 会扫描 `plugins\` 下的本地目录并注册其中的技能，技能前缀为 `local:<插件名>`。
+> 但它**不会出现在插件市场列表**里——那个列表只显示市场同步来源的插件，看不到本地插件是正常现象。
+
+验证是否生效：直接说「这些视频都多长」应能触发本技能；或运行 `probe` 确认脚本路径为
+`...\plugins\local\feishu-video-pick\<版本>\skills\feishu-video-pick\scripts\main.py`。
+
+清单文件名与目录层级是客户端相关的。换到别的客户端时优先用方式一；若对方也支持插件打包，
+只需按它的规范补一份清单，`SKILL.md` 与 `scripts/` 可原样复用。
 
 ### 方式三：不作为技能，直接命令行
 
