@@ -1,13 +1,12 @@
 // ==UserScript==
 // @name         飞书多维表格 · 视频任务认领助手
 // @namespace    https://github.com/Se1F9527/feishu-video-claim
-// @version      0.2.2
+// @version      0.2.3
 // @description  在飞书多维表格里逐行打开附件视频读取时长，挑出短视频并把姓名回填到标注者列。纯前端模拟人工操作，不调用开放平台接口，不需要企业授权。
 // @author       Se1F9527
-// @match        https://*.feishu.cn/base/*
-// @match        https://*.feishu.cn/wiki/*
-// @match        https://*.larksuite.com/base/*
-// @match        https://*.larksuite.com/wiki/*
+// @match        https://*.feishu.cn/*
+// @match        https://*.larksuite.com/*
+// @match        https://*.f.mioffice.cn/*
 // @grant        none
 // @run-at       document-idle
 // ==/UserScript==
@@ -29,7 +28,7 @@
   const STORAGE_KEY = 'fvc:config';
   const LOG_KEY = 'fvc:log';
   const RESULT_KEY = 'fvc:result';
-  const VERSION = '0.2.2';
+  const VERSION = '0.2.3';
 
   // 注入标记：用来在控制台快速确认脚本是否在本页生效
   document.documentElement.setAttribute('data-fvc', VERSION);
@@ -690,6 +689,13 @@
     panel.appendChild(head);
     panel.appendChild(body);
     document.body.appendChild(panel);
+
+    setTimeout(() => {
+      if (!findRows().length) {
+        setStatus('未识别到表格行：请确认当前是多维表格页面');
+        log('未识别到 [data-row-id] 行元素，可能不在多维表格页，或表格尚未加载完成');
+      }
+    }, 3000);
   }
 
   if (document.readyState === 'loading') {
