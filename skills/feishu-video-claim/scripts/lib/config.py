@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 from typing import Any
 
 APP_DIR = pathlib.Path(
@@ -75,6 +76,30 @@ def save(cfg: dict[str, Any]) -> pathlib.Path:
 
 def missing_required(cfg: dict[str, Any]) -> list[str]:
     return [key for key in REQUIRED_KEYS if not str(cfg.get(key, "")).strip()]
+
+
+class UrlError(ValueError):
+    """表格地址里取不到 base_token / table_id。"""
+
+
+def parse_table_url(url: str) -> tuple[str, str]:
+    """从多维表格地址里取出 (base_token, table_id)。
+
+    支持 ``https://xxx.feishu.cn/base/bascnXXX?table=tblXXX`` 这类地址；
+    知识库链接（/wiki/）里不带 base_token，明确报错而不是猜。
+    """
+    text = url.strip()
+    if "/wiki/" in text:
+        raise UrlError(
+            "这是知识库链接，地址里没有 base_token。请在表格里点「分享 → 复制链接」拿到 /base/ 开头的地址。"
+        )
+    base = re.search(r"/base/([A-Za-z0-9]+)", text)
+    if not base:
+        raise UrlError("地址里找不到 /base/<base_token>，请粘贴完整的多维表格地址。")
+    table = re.search(r"[?&]table(?:_?id)?=([A-Za-z0-9]+)", text, flags=re.IGNORECASE)
+    if not table:
+        raise UrlError("地址里找不到 table=<table_id>，请先在表格里切到目标数据表再复制地址。")
+    return base.group(1), table.group(1)
 
 
 def cache_path() -> pathlib.Path:

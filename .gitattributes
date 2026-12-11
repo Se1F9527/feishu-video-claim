@@ -1,0 +1,10 @@
+# 统一换行符，避免 Windows / macOS 来回切换时整文件被标记为改动
+* text=auto eol=lf
+
+*.py text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.svg text eol=lf
+
+*.cmd text eol=crlf
+*.bat text eol=crlf

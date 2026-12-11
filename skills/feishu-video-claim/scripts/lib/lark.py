@@ -22,6 +22,19 @@ class LarkError(RuntimeError):
     """lark-cli 调用失败。"""
 
 
+def brief_error(exc: BaseException) -> str:
+    """把 CLI 的多行报错压成一句，保留最关键的 message / hint。"""
+    first, _, rest = str(exc).partition("\n")
+    try:
+        data = json.loads(rest)
+    except json.JSONDecodeError:
+        return first if not rest.strip() else f"{first}｜{rest.strip().splitlines()[0]}"
+    message = _deep_find(data, "message")
+    hint = _deep_find(data, "hint")
+    parts = [first] + [str(part) for part in (message, hint) if part]
+    return "｜".join(dict.fromkeys(parts))
+
+
 def _binary() -> str:
     exe = shutil.which("lark-cli")
     if not exe:
@@ -88,6 +101,22 @@ def _pick_list(node: Any, keys: Iterable[str]) -> list[Any] | None:
     return None
 
 
+def _deep_find(node: Any, key: str) -> Any:
+    if isinstance(node, dict):
+        if key in node:
+            return node[key]
+        for value in node.values():
+            found = _deep_find(value, key)
+            if found is not None:
+                return found
+    elif isinstance(node, list):
+        for value in node:
+            found = _deep_find(value, key)
+            if found is not None:
+                return found
+    return None
+
+
 def list_fields(base_token: str, table_id: str) -> list[dict[str, Any]]:
     data = run_json(
         [
@@ -123,106 +152,10 @@ def _normalize_record(obj: Any) -> dict[str, Any] | None:
     return {"record_id": record_id, "fields": fields}
 
 
-def list_records(
-    base_token: str,
-    table_id: str,
-    field_names: list[str],
-    limit: int = 2000,
-) -> list[dict[str, Any]]:
-    """拉取记录。ndjson 输出到临时文件，避免长文本占满对话上下文。"""
-    work_dir = Path(tempfile.mkdtemp(prefix="lvc_"))
+def _read_ndjson(path: Path) -> list[dict[str, Any]]:
+    """逐行读 ndjson 并规范化；解析不了或不像记录的行直接跳过。"""
     records: list[dict[str, Any]] = []
-    offset = 0
-    for _ in range(50):  # 极端情况下防止死循环
-        out_name = f"records_{offset}.ndjson"
-        args = [
-            "base",
-            "+record-list",
-            "--base-token",
-            base_token,
-            "--table-id",
-            table_id,
-            "--format",
-            "ndjson",
-            "--limit",
-            str(limit),
-            "--offset",
-            str(offset),
-            "--output",
-            out_name,
-            "--overwrite",
-            "--as",
-            "user",
-        ]
-        for name in field_names:
-            args.extend(["--field-id", name])
-        stdout = run(args, cwd=str(work_dir))
-
-        target = work_dir / out_name
-        if not target.exists():
-            candidates = sorted(work_dir.glob("*.ndjson"))
-            if not candidates:
-                raise LarkError(f"未生成记录文件，lark-cli 输出：{stdout[:400]}")
-            target = candidates[-1]
-
-        page: list[dict[str, Any]] = []
-        for line in target.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                parsed = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            normalized = _normalize_record(parsed)
-            if normalized:
-                page.append(normalized)
-        records.extend(page)
-
-        more = '"has_more":true' in stdout.replace(" ", "") or '"has_more": true' in stdout
-        if not more or not page:
-            break
-        offset += len(page)
-
-    return records
-
-
-def get_records(
-    base_token: str, table_id: str, record_ids: list[str], field_names: list[str]
-) -> dict[str, dict[str, Any]]:
-    """按记录 ID 回读指定字段。"""
-    if not record_ids:
-        return {}
-    work_dir = Path(tempfile.mkdtemp(prefix="lvc_get_"))
-    args = [
-        "base",
-        "+record-get",
-        "--base-token",
-        base_token,
-        "--table-id",
-        table_id,
-        "--format",
-        "ndjson",
-        "--output",
-        "get.ndjson",
-        "--overwrite",
-        "--as",
-        "user",
-    ]
-    for record_id in record_ids:
-        args.extend(["--record-id", record_id])
-    for name in field_names:
-        args.extend(["--field-id", name])
-    run(args, cwd=str(work_dir))
-
-    result: dict[str, dict[str, Any]] = {}
-    target = work_dir / "get.ndjson"
-    if not target.exists():
-        candidates = sorted(work_dir.glob("*.ndjson"))
-        if not candidates:
-            return result
-        target = candidates[-1]
-    for line in target.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line:
             continue
@@ -232,7 +165,133 @@ def get_records(
             continue
         normalized = _normalize_record(parsed)
         if normalized:
-            result[normalized["record_id"]] = normalized["fields"]
+            records.append(normalized)
+    return records
+
+
+def _resolve_output(work_dir: Path, stdout: str, preferred: str) -> Path:
+    target = work_dir / preferred
+    if target.exists():
+        return target
+    candidates = sorted(work_dir.glob("*.ndjson"), key=lambda p: p.stat().st_mtime)
+    if not candidates:
+        raise LarkError(f"未生成记录文件，lark-cli 输出：{stdout[:400]}")
+    return candidates[-1]
+
+
+def _manifest_has_more(stdout: str) -> bool | None:
+    """从命令输出里取 has_more；取不到返回 None，交给调用方按条数判断。"""
+    text = stdout.strip()
+    if not text:
+        return None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        compact = text.replace(" ", "")
+        if '"has_more":true' in compact:
+            return True
+        if '"has_more":false' in compact:
+            return False
+        return None
+    flag = _deep_find(data, "has_more")
+    return flag if isinstance(flag, bool) else None
+
+
+def list_records(
+    base_token: str,
+    table_id: str,
+    field_names: list[str],
+    limit: int = 2000,
+) -> list[dict[str, Any]]:
+    """拉取记录。ndjson 输出到临时文件，避免长文本占满对话上下文。"""
+    records: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    offset = 0
+    with tempfile.TemporaryDirectory(prefix="lvc_") as tmp:
+        work_dir = Path(tmp)
+        for _ in range(50):  # 极端情况下防止死循环
+            out_name = f"records_{offset}.ndjson"
+            args = [
+                "base",
+                "+record-list",
+                "--base-token",
+                base_token,
+                "--table-id",
+                table_id,
+                "--format",
+                "ndjson",
+                "--limit",
+                str(limit),
+                "--offset",
+                str(offset),
+                "--output",
+                out_name,
+                "--overwrite",
+                "--as",
+                "user",
+            ]
+            for name in field_names:
+                args.extend(["--field-id", name])
+            stdout = run(args, cwd=str(work_dir))
+
+            page = _read_ndjson(_resolve_output(work_dir, stdout, out_name))
+            fresh = [row for row in page if row["record_id"] not in seen]
+
+            # 一页没取满就一定到底了；取满时以清单为准，清单不可读则按「还有下一页」处理
+            more = len(page) >= limit
+            flag = _manifest_has_more(stdout) if more else None
+            has_more = more if flag is None else flag
+            # 没有新记录说明接口没按 offset 翻页，再问也是同一页，立即停
+            if not fresh:
+                break
+            seen.update(row["record_id"] for row in fresh)
+            records.extend(fresh)
+            if not has_more:
+                break
+            offset += len(page)
+
+    return records
+
+
+def get_records(
+    base_token: str, table_id: str, record_ids: list[str], field_names: list[str]
+) -> dict[str, dict[str, Any]]:
+    """按记录 ID 回读指定字段。"""
+    result: dict[str, dict[str, Any]] = {}
+    if not record_ids:
+        return result
+    with tempfile.TemporaryDirectory(prefix="lvc_get_") as tmp:
+        work_dir = Path(tmp)
+        for start in range(0, len(record_ids), 100):
+            out_name = f"get_{start}.ndjson"
+            args = [
+                "base",
+                "+record-get",
+                "--base-token",
+                base_token,
+                "--table-id",
+                table_id,
+                "--format",
+                "ndjson",
+                "--output",
+                out_name,
+                "--overwrite",
+                "--as",
+                "user",
+            ]
+            for record_id in record_ids[start : start + 100]:
+                args.extend(["--record-id", record_id])
+            for name in field_names:
+                args.extend(["--field-id", name])
+            stdout = run(args, cwd=str(work_dir))
+            target = work_dir / out_name
+            if not target.exists():
+                candidates = sorted(work_dir.glob("*.ndjson"), key=lambda p: p.stat().st_mtime)
+                if not candidates:
+                    continue
+                target = candidates[-1]
+            for record in _read_ndjson(target):
+                result[record["record_id"]] = record["fields"]
     return result
 
 
@@ -295,22 +354,6 @@ def download_attachment(
     new_files = [p for p in out_dir.iterdir() if p.is_file() and p.name not in before]
     if new_files:
         return max(new_files, key=lambda p: p.stat().st_mtime)
-    return None
-
-
-def _deep_find(node: Any, key: str) -> Any:
-    if isinstance(node, dict):
-        if key in node:
-            return node[key]
-        for value in node.values():
-            found = _deep_find(value, key)
-            if found is not None:
-                return found
-    elif isinstance(node, list):
-        for value in node:
-            found = _deep_find(value, key)
-            if found is not None:
-                return found
     return None
 
 

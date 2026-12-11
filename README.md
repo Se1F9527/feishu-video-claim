@@ -10,6 +10,7 @@
 
 | 动作 | 说明 | 写表 |
 |---|---|---|
+| `init` | 用表格地址生成配置并校验列名 | 否 |
 | `probe` | 字段与授权体检，打印真实字段清单 | 否 |
 | `stats` | 只读统计：条数、直方图、中位数、分位数、最短 10 条、阈值试算 | 否 |
 | `claim` | 按区间或最短优先筛选并回写姓名，默认只预演 | 需 `--yes` |
@@ -23,34 +24,93 @@
 ## 依赖
 
 - Python 3.9+（只用标准库，不需要 pip install）
-- 已安装并启用 **飞书 / Lark 插件**，`lark-cli` 在 PATH 上
+- `lark-cli` 在 PATH 上（随飞书 / Lark 客户端的能力插件提供，也可单独安装）
 - 可选：`ffprobe`（装了能解析非 mp4/mov 格式，不装则这类附件记为「时长未知」）
+
+技能本身不依赖任何特定客户端：`.trae-plugin/plugin.json` 只是清单包装，真正的能力都在
+`skills/feishu-video-claim/`（`SKILL.md` + `scripts/`）里，与宿主无关。
 
 ## 安装
 
-**方式一：作为插件**
+三种形态按环境任选：
 
-把本仓库放进 Trae 插件目录，按 `<registry>/<plugin>/<version>/` 结构组织：
+| 形态 | 适合 | 需要的文件 |
+|---|---|---|
+| 技能包（最通用） | 任何支持 `SKILL.md` 的 AI 客户端 | `skills/feishu-video-claim/` |
+| 插件 | 支持插件清单的客户端（如 Trae） | 整个仓库 |
+| 纯命令行 | 不需要 AI 参与 | `skills/feishu-video-claim/scripts/` |
+
+### 方式一：作为技能包（最通用，推荐）
+
+技能的核心是 `skills/feishu-video-claim/SKILL.md`，遵循通用的 Agent Skills 格式（YAML frontmatter
+里的 `name` 与 `description`，正文写触发条件、意图映射与执行规程）。把整个
+`skills/feishu-video-claim/` 文件夹复制到你所用客户端的技能目录即可：
+
+| 客户端 | 技能目录 |
+|---|---|
+| Trae | `~/.trae-cn/skills/`（Windows：`C:\Users\<你>\.trae-cn\skills\`） |
+| Claude Code | `~/.claude/skills/`，或项目内 `.claude/skills/` |
+| 其他 | 按其文档约定的 skills 目录 |
+
+```bash
+git clone https://github.com/Se1F9527/feishu-video-claim.git
+cp -r feishu-video-claim/skills/feishu-video-claim ~/.trae-cn/skills/   # 换成你的技能目录
+```
+
+skill 目录自带脚本，复制过去就能用，不需要额外安装或构建。
+
+### 方式二：作为插件
+
+仓库根目录的 `.trae-plugin/plugin.json` 是插件清单，声明名称、版本、图标与 `skills` 入口。
+支持该清单格式的客户端，把整个仓库按它约定的插件目录结构放进去即可，例如 Trae：
 
 ```
 ~/.trae-cn/plugins/<registry>/feishu-video-claim/0.1.0/
 ```
 
-然后重启 Trae，插件会通过 `.trae-plugin/plugin.json` 注册 `skills/feishu-video-claim`。
+重启客户端后，插件通过清单注册内置技能，不必再单独复制 skill 文件夹。
 
-**方式二：作为单个 skill（最省事）**
+清单文件名与目录层级是客户端相关的。换到别的客户端时，优先用方式一；若对方也支持插件打包，
+只需按它的规范补一份对应清单，`SKILL.md` 与 `scripts/` 可原样复用。
+
+### 方式三：不作为技能，直接命令行
+
+只要 Python 和 `lark-cli` 就够，clone 下来即可运行：
 
 ```bash
 git clone https://github.com/Se1F9527/feishu-video-claim.git
-cp -r feishu-video-claim/skills/feishu-video-claim ~/.trae-cn/skills/
+cd feishu-video-claim
+python skills/feishu-video-claim/scripts/main.py probe
 ```
-
-Windows 下直接把 `skills\feishu-video-claim` 整个文件夹复制到 `C:\Users\<你>\.trae-cn\skills\` 即可。
-skill 目录自带脚本，复制过去就能用。
 
 ## 配置
 
-首次运行会自动生成 `~/.feishu-video-claim/config.json`：
+用 `init` 生成配置，不用手改 JSON：粘贴表格地址、给出姓名即可。
+
+```bash
+SKILL=skills/feishu-video-claim/scripts/main.py
+python $SKILL init --url "https://xxx.feishu.cn/base/bascnxxxx?table=tblxxxx" --name "你的名字"
+```
+
+地址直接取自浏览器地址栏：
+
+```
+https://xxx.feishu.cn/base/bascnxxxxxxxxx?table=tblxxxxxxxx
+                            ^^^^^^^^^^^^^        ^^^^^^^^^^
+```
+
+授权可用时，`init` 会顺带拉取字段清单并校验列名；列名不是默认值时用
+`--video <视频列> --annotator <标注者列> --id <任务标识列>` 指定。
+之后要改阈值或模式，不必再带地址：
+
+```bash
+python $SKILL init --mode shortest --top-n 5          # 改成最短优先取 5 条
+python $SKILL init --mode range --min 6 --max 10      # 改成 6–10 秒
+```
+
+注意：知识库链接（`/wiki/`）里没有 `base_token`，`init` 会明确报错，请复制 `/base/` 开头的地址。
+
+生成的文件在 `~/.feishu-video-claim/config.json`：
 
 ```json
 {
@@ -69,18 +129,9 @@ skill 目录自带脚本，复制过去就能用。
 }
 ```
 
-`base_token` 与 `table_id` 从表格地址取：
-
-```
-https://xxx.feishu.cn/base/bascnxxxxxxxxx?table=tblxxxxxxxx
-                            ^^^^^^^^^^^^^        ^^^^^^^^^^
-```
-
-字段名照抄表头即可，不确定就先跑 `probe` 看真实字段清单。
-
 ## 用法
 
-装好后直接用自然语言说需求，AI 会选对应动作：
+加载技能后，直接用自然语言说需求，宿主 AI 会按 `SKILL.md` 的意图映射选对应动作：
 
 > 你：飞书那批标注任务，现在空着的视频都多长？
 > AI：43 条空行，测出 41 条。中位数 14 秒，最短 4 条是 5.2 / 6.1 / 6.8 / 7.4 秒，8–12 秒命中 7 条。
@@ -89,19 +140,22 @@ https://xxx.feishu.cn/base/bascnxxxxxxxxx?table=tblxxxxxxxx
 > 你：写。
 > AI：3 条已写入并回读校验通过，日志在 `~/.feishu-video-claim/data/logs/claim_20261211.log`。
 
-也可以直接跑命令：
+也可以直接跑命令（在仓库根目录执行）：
 
 ```bash
-python scripts/main.py probe
-python scripts/main.py stats
-python scripts/main.py stats --min 8 --max 12          # 试算命中数，不写表
-python scripts/main.py claim --mode shortest --top-n 5 # 预演，不写表
-python scripts/main.py claim --mode shortest --top-n 5 --yes
-python scripts/main.py claim --mode range --min 6 --max 10 --limit 3 --yes
-python scripts/main.py claim --yes --watch 120         # 守候新任务
-python scripts/main.py rollback                        # 预演撤回
-python scripts/main.py rollback --yes
+SKILL=skills/feishu-video-claim/scripts/main.py
+python $SKILL probe
+python $SKILL stats
+python $SKILL stats --min 8 --max 12          # 试算命中数，不写表python $SKILL claim --mode shortest --top-n 5 # 预演，不写表
+python $SKILL claim --mode shortest --top-n 5 --yes
+python $SKILL claim --mode range --min 6 --max 10 --limit 3 --yes
+python $SKILL claim --yes --watch 120         # 守候新任务
+python $SKILL rollback                        # 预演撤回
+python $SKILL rollback --yes
 ```
+
+Windows PowerShell 下把 `$SKILL` 换成完整路径并加引号，例如
+`python "skills\feishu-video-claim\scripts\main.py" stats`。
 
 ## 安全设计
 
@@ -120,16 +174,29 @@ python scripts/main.py rollback --yes
 ## 目录结构
 
 ```
-.trae-plugin/plugin.json          插件清单
-skills/feishu-video-claim/
+.trae-plugin/plugin.json          插件清单（客户端相关，方式二才需要）
+skills/feishu-video-claim/        技能本体（与客户端无关，方式一/三只需要这一层）
   SKILL.md                        触发词、意图映射、执行规程
-  scripts/main.py                 四个动作的入口
+  scripts/main.py                 五个动作的入口
   scripts/lib/config.py           配置与数据目录
   scripts/lib/lark.py             lark-cli 调用封装
   scripts/lib/duration.py         时长解析（mp4 mvhd + ffprobe 兜底）
+tests/test_core.py                本地测试（不需要飞书授权）
 config.example.json               配置模板
 docs/方案书.md                     设计与验收标准
 ```
+
+只有 `skills/feishu-video-claim/` 是运行必需；`.trae-plugin/`、`assets/`、`docs/` 都服务于插件打包与文档。
+
+## 测试
+
+只依赖标准库，不需要飞书授权，也不会访问任何表格：
+
+```bash
+python -m unittest discover -s tests
+```
+
+覆盖 mp4 时长解析、表格地址解析、分页与去重、按记录回读、单元格取值规范化。
 
 ## License
 

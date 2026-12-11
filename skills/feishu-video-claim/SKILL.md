@@ -3,7 +3,7 @@ name: feishu-video-claim
 description: "飞书多维表格视频标注任务助手——读取标注者为空的任务、下载附件测量视频时长、按秒数区间或最短优先筛选，并把姓名回写到标注者列。当用户提到飞书多维表格、视频标注任务、抢标注任务、按视频时长挑任务、认领任务时使用。"
 license: MIT
 metadata:
-  version: 0.1.0
+  version: 0.1.1
 ---
 
 # 飞书视频任务认领
@@ -12,12 +12,12 @@ metadata:
 
 ## 前置条件
 
-1. 已安装并启用飞书/Lark 插件，`lark-cli` 在 PATH 上；
+1. `lark-cli` 在 PATH 上（随飞书/Lark 能力插件提供，或单独安装；与当前宿主客户端无关）；
 2. 已完成 `lark-cli config init` 扫码授权（用户身份，权限等于本人文档权限）；
 3. `~/.feishu-video-claim/config.json` 里填好 `base_token`、`table_id`、三个字段名、`claim_name`；
 4. Python 3.9+（仅用标准库，无需 pip 安装；ffprobe 可选，装了能兜底解析非 mp4 格式）。
 
-配置缺失时先跑 `probe`，它会打印真实字段清单，按提示补 `config.json`。
+配置缺失时先跑 `init`：粘贴表格地址和姓名即可生成配置，授权可用时还会校验列名。
 
 ## 脚本入口
 
@@ -27,12 +27,13 @@ metadata:
 python "<skill_dir>/scripts/main.py" <动作> [参数]
 ```
 
-PowerShell 下路径要加引号。四个动作：`probe`、`stats`、`claim`、`rollback`。
+PowerShell 下路径要加引号。五个动作：`init`、`probe`、`stats`、`claim`、`rollback`。
 
 ## 意图映射
 
 | 用户说 | 执行 |
 |---|---|
+| 帮我配置 / 绑定这张表 / 我叫某某 | `init --url <表格地址> --name <姓名>` |
 | 体检 / 检查配置 / 能不能用 | `probe` |
 | 看看空着的任务都多长 | `stats` |
 | 8–12 秒的有几条 / 这个区间能中几条 | `stats --min 8 --max 12` |
@@ -43,7 +44,7 @@ PowerShell 下路径要加引号。四个动作：`probe`、`stats`、`claim`、
 | 一次最多抢 3 条 | 加 `--limit 3` |
 | 帮我盯着，有新任务就抢 | `claim --yes --watch 120` |
 | 撤回昨天抢错的 | `rollback`，必要时 `rollback --log <路径> --yes` |
-| 以后按 6–10 秒算 | 改 `config.json` 的 `min_seconds` / `max_seconds` 后告知用户 |
+| 以后按 6–10 秒算 | `init --mode range --min 6 --max 10`（沿用已配置的表格） |
 
 ## 执行规程
 

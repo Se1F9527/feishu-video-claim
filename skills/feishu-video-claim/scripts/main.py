@@ -91,6 +91,101 @@ def log_event(entry: dict) -> Path:
     return path
 
 
+# --------------------------------------------------------------------------- init
+
+
+INIT_EXAMPLE = (
+    'init --url "https://xxx.feishu.cn/base/bascnxxxx?table=tblxxxx" --name "你的名字"'
+)
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    """用一条表格地址生成配置，少一步手改 JSON。
+
+    不做交互式提问：这个动作通常由 AI 代跑，没有可输入的终端，缺参数时直接给出可复制的命令。
+    """
+    cfg = config.load()
+    if args.url or not (cfg.get("base_token") and cfg.get("table_id")):
+        if not args.url:
+            say("还没有配置表格。首次配置需要提供表格地址，例如：")
+            say(f"  python main.py {INIT_EXAMPLE}")
+            return 1
+        try:
+            base_token, table_id = config.parse_table_url(args.url)
+        except config.UrlError as exc:
+            say(str(exc))
+            return 1
+    else:
+        # 已配置过表格，这次只是来改阈值/姓名，沿用原表格
+        base_token, table_id = cfg["base_token"], cfg["table_id"]
+
+    cfg["base_token"] = base_token
+    cfg["table_id"] = table_id
+    cfg["claim_name"] = (args.name or cfg["claim_name"]).strip()
+    if args.video:
+        cfg["field_video"] = args.video
+    if args.annotator:
+        cfg["field_annotator"] = args.annotator
+    if args.id_field:
+        cfg["field_id"] = args.id_field
+    if args.mode:
+        cfg["mode"] = args.mode
+    for key, value in (("min_seconds", args.min_seconds), ("max_seconds", args.max_seconds)):
+        if value is not None:
+            cfg[key] = value
+    if args.top_n is not None:
+        cfg["top_n"] = args.top_n
+    if args.limit is not None:
+        cfg["max_claims_per_run"] = args.limit
+
+    say("")
+    say(f"base_token：{base_token}")
+    say(f"table_id：{table_id}")
+
+    # 授权可用时顺手校验字段名，写错的当场发现；授权没做就只落配置
+    fields: list[dict] = []
+    try:
+        fields = lark.list_fields(base_token, table_id)
+    except lark.LarkError as exc:
+        say(f"暂时读不到字段清单（{lark.brief_error(exc)}），跳过列名校验，授权后请跑 probe 复核。")
+
+    problems = []
+    if fields:
+        names = {item.get("field_name") or item.get("name") for item in fields}
+        say("")
+        say(f"字段清单（共 {len(fields)} 个）：")
+        for item in fields:
+            name = item.get("field_name") or item.get("name") or ""
+            say(f"  - {name}｜{field_type_name(item)}")
+        for key, label in (
+            ("field_video", "视频列"),
+            ("field_annotator", "标注者列"),
+            ("field_id", "任务标识列"),
+        ):
+            if cfg.get(key) and cfg[key] not in names:
+                problems.append(f"{label}「{cfg[key]}」不在字段清单里")
+
+    if problems:
+        say("")
+        say("配置未保存，请用下面的参数改正后重试：")
+        for problem in problems:
+            say(f"  - {problem}")
+        say("  参数：--video <视频列名> --annotator <标注者列名> --id <任务标识列名>")
+        return 1
+
+    if not cfg["claim_name"]:
+        say("未提供姓名。首次配置需要姓名，例如：")
+        say(f"  python main.py {INIT_EXAMPLE}")
+        say("已配置过表格时只需：  python main.py init --name \"你的名字\"")
+        return 1
+
+    path = config.save(cfg)
+    say("")
+    say(f"配置已保存：{path}")
+    say("下一步：python main.py probe 做一次体检。")
+    return 0
+
+
 # --------------------------------------------------------------------------- probe
 
 
@@ -364,8 +459,17 @@ def cmd_stats(args: argparse.Namespace) -> int:
     say("")
     say("== 阈值试算 ==")
     say(f"区间 {low}–{high}s：命中 {len(hits)} 条（共 {len(measured)} 条可测）")
-    short_n = cfg.get("top_n", 10)
-    say(f"最短优先取 {short_n} 条：需要时长 ≥ {low}s，共 {len(measured)} 条候选")
+    shortlist = select_targets(
+        targets,
+        "shortest",
+        args.min_seconds if args.min_seconds is not None else 0,
+        high,
+        cfg.get("top_n", 10),
+        cfg.get("max_claims_per_run", 10),
+    )
+    if shortlist:
+        span = f"{shortlist[0]['duration']}–{shortlist[-1]['duration']}s"
+        say(f"最短优先：取最短 {len(shortlist)} 条，时长 {span}")
     say("（以上均为只读结果，未写入任何单元格）")
     return 0
 
@@ -491,10 +595,24 @@ def apply_claims(cfg: dict, chosen: list[dict]) -> dict:
             lark.update_records(base_token, table_id, updates)
         except lark.LarkError as exc:
             say(f"批量写入失败：{exc}")
+            failed = [{**row, "reason": f"批量写入失败：{exc}"} for row in chosen if row["record_id"] in updates]
+            for row in failed:
+                # 批量接口整体失败时无法确定哪些已落库，记下来供事后核对
+                log_event(
+                    {
+                        "ts": now_iso(),
+                        "action": "fail",
+                        "record_id": row["record_id"],
+                        "label": row["label"],
+                        "duration": row["duration"],
+                        "name": name,
+                        "reason": "批量写入失败，是否落库未确认",
+                    }
+                )
             return {
                 "ok": 0,
                 "skipped": skipped,
-                "failed": [{**row, "reason": "批量写入失败"} for row in chosen if row["record_id"] in updates],
+                "failed": failed,
                 "log": config.ensure_dirs()["logs"] / f"claim_{today()}.log",
             }
 
@@ -629,6 +747,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    init = sub.add_parser("init", help="用表格地址生成配置（不写表）")
+    init.add_argument("--url", help="多维表格地址，含 /base/<token>?table=<tbl>")
+    init.add_argument("--name", help="写入标注者列的姓名")
+    init.add_argument("--video", help="视频附件列名")
+    init.add_argument("--annotator", help="标注者列名")
+    init.add_argument("--id", dest="id_field", help="任务标识列名")
+    init.add_argument("--mode", choices=["range", "shortest"], help="筛选模式")
+    init.add_argument("--min", dest="min_seconds", type=float, help="最小时长（秒）")
+    init.add_argument("--max", dest="max_seconds", type=float, help="最大时长（秒）")
+    init.add_argument("--top-n", dest="top_n", type=int, help="shortest 模式取几条")
+    init.add_argument("--limit", type=int, help="单轮最多写几条")
+    init.set_defaults(func=cmd_init)
+
     probe = sub.add_parser("probe", help="字段与授权体检（只读）")
     probe.set_defaults(func=cmd_probe)
 
@@ -664,7 +795,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.func(args)
     except lark.LarkError as exc:
-        say(f"调用飞书接口失败：{exc}")
+        say(f"调用飞书接口失败：{lark.brief_error(exc)}")
         return 1
     except KeyboardInterrupt:
         say("已中断。")
