@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         飞书多维表格 · 视频任务认领助手
 // @namespace    https://github.com/Se1F9527/feishu-video-claim
-// @version      0.2.3
+// @version      0.2.4
 // @description  在飞书多维表格里逐行打开附件视频读取时长，挑出短视频并把姓名回填到标注者列。纯前端模拟人工操作，不调用开放平台接口，不需要企业授权。
 // @author       Se1F9527
 // @match        https://*.feishu.cn/*
@@ -28,7 +28,7 @@
   const STORAGE_KEY = 'fvc:config';
   const LOG_KEY = 'fvc:log';
   const RESULT_KEY = 'fvc:result';
-  const VERSION = '0.2.3';
+  const VERSION = '0.2.4';
 
   // 注入标记：用来在控制台快速确认脚本是否在本页生效
   document.documentElement.setAttribute('data-fvc', VERSION);
@@ -90,12 +90,45 @@
 
   // ------------------------------------------------------------------ 行与单元格
 
+  let workDoc = document;
+
+  function searchDocs() {
+    const list = [document];
+    document.querySelectorAll('iframe').forEach((frame) => {
+      try {
+        if (frame.contentDocument) list.push(frame.contentDocument);
+      } catch (err) {
+        /* 跨域 iframe 无法访问 */
+      }
+    });
+    return list;
+  }
+
+  function allVideos() {
+    const found = [];
+    searchDocs().forEach((doc) => {
+      try {
+        Array.from(doc.querySelectorAll('video')).forEach((video) => {
+          if (isVisible(video)) found.push(video);
+        });
+      } catch (err) {
+        /* 忽略 */
+      }
+    });
+    return found;
+  }
+
+  function activeEl() {
+    return (workDoc && workDoc.activeElement) || document.activeElement;
+  }
+
   function findScroller() {
     const rows = findRows();
     if (!rows.length) return null;
+    const doc = workDoc;
     let node = rows[0].parentElement;
-    while (node && node !== document.body) {
-      const style = getComputedStyle(node);
+    while (node && node !== doc.body) {
+      const style = doc.defaultView.getComputedStyle(node);
       if (/(auto|scroll)/.test(style.overflowY) && node.scrollHeight > node.clientHeight + 20) return node;
       node = node.parentElement;
     }
@@ -103,15 +136,22 @@
   }
 
   function findRows() {
-    let rows = Array.from(document.querySelectorAll('[data-row-id]'));
-    if (!rows.length) rows = Array.from(document.querySelectorAll('[role="row"]'));
-    if (!rows.length) {
-      // 结构推断：含多个子元素、且内部出现 data-field-id 的容器
-      rows = Array.from(document.querySelectorAll('div')).filter(
-        (el) => el.children.length >= 3 && el.querySelector('[data-field-id]') && el.children[0].children.length > 0
-      );
+    for (const doc of searchDocs()) {
+      let rows = Array.from(doc.querySelectorAll('[data-row-id]'));
+      if (!rows.length) rows = Array.from(doc.querySelectorAll('[role="row"]'));
+      if (!rows.length) {
+        // 结构推断：含多个子元素、且内部出现 data-field-id 的容器
+        rows = Array.from(doc.querySelectorAll('div')).filter(
+          (el) => el.children.length >= 3 && el.querySelector('[data-field-id]')
+        );
+      }
+      const visible = rows.filter(isVisible);
+      if (visible.length) {
+        workDoc = doc;
+        return visible;
+      }
     }
-    return rows.filter(isVisible);
+    return [];
   }
 
   function cellsOf(row) {
@@ -219,7 +259,7 @@
   async function waitForVideo(timeout) {
     const start = Date.now();
     while (Date.now() - start < timeout) {
-      const video = Array.from(document.querySelectorAll('video')).find(isVisible);
+      const video = allVideos()[0];
       if (video) return video;
       await sleep(150);
     }
@@ -251,13 +291,22 @@
   }
 
   async function closePreview() {
+    const win = (workDoc && workDoc.defaultView) || window;
     for (const type of ['keydown', 'keyup']) {
-      document.dispatchEvent(new KeyboardEvent(type, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+      const event = new KeyboardEvent(type, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true });
+      document.dispatchEvent(event);
+      try {
+        workDoc.dispatchEvent(
+          new workDoc.defaultView.KeyboardEvent(type, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true })
+        );
+      } catch (err) {
+        /* 忽略 */
+      }
     }
     await sleep(280);
-    if (!Array.from(document.querySelectorAll('video')).some(isVisible)) return;
+    if (!allVideos().length) return;
 
-    const closers = Array.from(document.querySelectorAll('[class*="close"],[aria-label*="关闭"],[aria-label*="Close"]'));
+    const closers = Array.from(workDoc.querySelectorAll('[class*="close"],[aria-label*="关闭"],[aria-label*="Close"]'));
     const button = closers.find(isVisible);
     if (button) {
       button.click();
@@ -310,11 +359,11 @@
     cell.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, view: window }));
     await sleep(300);
 
-    if (!(await typeInto(document.activeElement, name))) {
+    if (!(await typeInto(activeEl(), name))) {
       return { ok: false, reason: '无法进入单元格编辑态' };
     }
 
-    const target = document.activeElement;
+    const target = activeEl();
     target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
     target.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
     await sleep(450);
@@ -544,10 +593,11 @@
     });
 
     const rows = findRows();
-    log(`findRows()：${rows.length} 行`);
+    log(`findRows()：${rows.length} 行${rows.length ? '' : '（含 iframe 内）'}`);
+    log(`生效文档：${workDoc === document ? '主页面' : 'iframe 内'}`);
     if (!rows.length) {
-      log('若 canvas 大于 0，说明表格是画布渲染，当前的 DOM 定位方式不适用。');
-      log('若 iframe 可访问，请看帧内的语义属性与滚动容器结论。');
+      log('若 canvas 大于 0，说明表格是画布渲染，DOM 定位方式不适用。');
+      log('若 iframe 都不可访问，说明表格在跨域框架内，脚本进不去。');
     }
 
     const report = { version: VERSION, url: location.href, rows: rows.length, frames: frames.length };
