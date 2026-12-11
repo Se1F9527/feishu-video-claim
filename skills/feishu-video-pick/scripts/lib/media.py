@@ -12,7 +12,7 @@ mp4 的时长写在 ``moov.mvhd`` 里，一共只有两个整数：``timescale``
 前提
 ----
 需要环境变量 ``LARKSUITE_CLI_USER_ACCESS_TOKEN``（由飞书插件注入）。
-脱离该环境时抛 ``TokenMissing``，由调用方提示改用下载兜底。
+脱离该环境时抛 ``TokenMissing``，没有退回到整包下载的路径。
 """
 
 from __future__ import annotations

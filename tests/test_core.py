@@ -239,6 +239,49 @@ class ApplyClaimsTests(unittest.TestCase):
         updater.assert_not_called()
 
 
+class CandidateFilterTests(unittest.TestCase):
+    """行区间的本地筛选必须与 apply_claims 的占用口径一致。"""
+
+    CFG = {
+        "base_token": "b",
+        "table_id": "t",
+        "field_video": "视频附件",
+        "field_annotator": "标注员",
+        "field_time": "标注时间",
+        "field_status": "标注状态",
+        "field_id": "文本",
+    }
+
+    ROWS = [
+        # 人员字段只有 id、没有名字：cell_text 为空，但确实已被占用
+        {
+            "record_id": "r1",
+            "fields": {
+                "视频附件": [{"file_token": "f1", "name": "a.mp4", "size": 1024}],
+                "标注员": [{"id": "ou_other"}],
+            },
+        },
+        # 真正的空行
+        {
+            "record_id": "r2",
+            "fields": {
+                "视频附件": [{"file_token": "f2", "name": "b.mp4", "size": 1024}],
+                "标注员": [],
+                "文本": "任务2",
+            },
+        },
+    ]
+
+    def test_row_range_filters_id_only_annotator(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            config, "APP_DIR", Path(tmp)
+        ), mock.patch.object(lark, "list_records", return_value=self.ROWS), mock.patch.object(
+            main, "measure_items", lambda *a, **k: None
+        ):
+            candidates, _ = main.load_candidates(self.CFG, row_start=1, row_end=10)
+        self.assertEqual([c["record_id"] for c in candidates], ["r2"])
+
+
 
 class GetRecordsTests(unittest.TestCase):
     def test_reads_back_by_id(self):

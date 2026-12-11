@@ -461,6 +461,8 @@ def cmd_claim(args: argparse.Namespace) -> int:
         if not args.yes:
             say("")
             say(f"预演结束：没有写入任何单元格。用 --count N 指定条数，确认后加 --yes 执行。")
+            if args.watch:
+                say("注意：--watch 要配 --yes 才会循环守候，预演只输出一次。")
             return 0
 
         if not open_id:
@@ -723,7 +725,8 @@ def cmd_rollback(args: argparse.Namespace) -> int:
         if mine:
             updates[entry["record_id"]] = {field: None}
         else:
-            actual = lark.cell_text(raw) or "（空）"
+            # 人员字段可能只回 id 不回名字：cell_text 为空但确实被占用
+            actual = lark.cell_text(raw) or ("他人" if has_person_id(raw) else "（空）")
             keep.append({**entry, "actual": actual})
 
     for row in keep:
@@ -844,7 +847,9 @@ def load_candidates(
         rows = []
         for row in window:
             fields = row["fields"]
-            if lark.cell_text(fields.get(annotator)):
+            annotator_value = fields.get(annotator)
+            # 人员字段可能只回 id 不回名字（cell_text 为空串），必须按 id 判占用
+            if lark.cell_text(annotator_value) or has_person_id(annotator_value):
                 continue
             if not any_state:
                 if time_field and lark.cell_text(fields.get(time_field)):
