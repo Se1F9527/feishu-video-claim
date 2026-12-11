@@ -469,44 +469,94 @@
 
   // ------------------------------------------------------------------ 诊断
 
-  async function runDiagnose() {
-    const rows = findRows();
-    const first = rows[0];
-    const cells = first ? cellsOf(first) : [];
-    const report = {
-      url: location.href,
-      rowCount: rows.length,
-      rowAttributes: first ? Array.from(first.attributes).map((a) => `${a.name}="${a.value}"`) : [],
-      rowChildCount: first ? first.children.length : 0,
-      cellReport: cells.slice(0, 10).map((cell, index) => ({
-        index: index + 1,
-        fieldId: cell.getAttribute('data-field-id'),
-        classes: (cell.getAttribute('class') || '').slice(0, 120),
-        text: textOf(cell).slice(0, 60),
-        hasImg: !!cell.querySelector('img'),
-        hasVideo: !!cell.querySelector('video'),
-      })),
-      scrollerFound: !!findScroller(),
-      annotatedCandidates: Array.from(document.querySelectorAll('[data-field-id]')).length,
-    };
+  function describeDocument(doc, name) {
+    const lines = [];
+    let total = 0;
+    let canvas = 0;
+    let imgs = 0;
+    let videos = 0;
+    try {
+      total = doc.querySelectorAll('*').length;
+      canvas = doc.querySelectorAll('canvas').length;
+      imgs = doc.querySelectorAll('img').length;
+      videos = doc.querySelectorAll('video').length;
+    } catch (err) {
+      return [`${name}：不可访问（跨域）`];
+    }
+    lines.push(`${name}：元素 ${total}｜canvas ${canvas}｜img ${imgs}｜video ${videos}`);
 
+    const attrs = {};
+    try {
+      doc.querySelectorAll('*').forEach((el) => {
+        const list = el.attributes || [];
+        for (let i = 0; i < list.length; i++) {
+          const attrName = list[i].name;
+          if (/row|record|cell|grid|field/i.test(attrName)) {
+            attrs[attrName] = (attrs[attrName] || 0) + 1;
+          }
+        }
+      });
+    } catch (err) {
+      /* 忽略 */
+    }
+    const sorted = Object.entries(attrs).sort((a, b) => b[1] - a[1]).slice(0, 6);
+    lines.push(
+      sorted.length ? `语义属性：${sorted.map(([key, count]) => `${key}×${count}`).join(' ')}` : '语义属性：一个都没有'
+    );
+
+    let best = null;
+    try {
+      doc.querySelectorAll('div').forEach((el) => {
+        if (el.scrollHeight > el.clientHeight + 40 && el.clientHeight > 80) {
+          if (!best || el.scrollHeight > best.scrollHeight) best = el;
+        }
+      });
+    } catch (err) {
+      /* 忽略 */
+    }
+    if (best) {
+      const cls = (best.getAttribute('class') || '').slice(0, 50);
+      lines.push(`可滚动：scrollH=${best.scrollHeight} clientH=${best.clientHeight} class=${cls || '无'}`);
+    } else {
+      lines.push('可滚动容器：未找到');
+    }
+    return lines;
+  }
+
+  async function runDiagnose() {
     log('== 诊断 ==');
-    log(`识别到行数：${report.rowCount}`);
-    log(`行属性：${report.rowAttributes.join(' ') || '（无）'}`);
-    log(`滚动容器：${report.scrollerFound ? '已找到' : '未找到'}`);
-    report.cellReport.forEach((cell) => {
-      log(`  列${cell.index}｜field=${cell.fieldId || '无'}｜文字「${cell.text}」｜图片=${cell.hasImg}`);
+    describeDocument(document, '主页').forEach((line) => log(line));
+
+    const frames = Array.from(document.querySelectorAll('iframe'));
+    log(`iframe：${frames.length} 个`);
+    frames.slice(0, 5).forEach((frame, index) => {
+      const src = (frame.getAttribute('src') || '').slice(0, 70);
+      let accessible = false;
+      try {
+        accessible = !!frame.contentDocument;
+      } catch (err) {
+        accessible = false;
+      }
+      log(`  #${index + 1} 可访问=${accessible ? '是' : '否'} src=${src}`);
+      if (accessible) {
+        describeDocument(frame.contentDocument, `  帧${index + 1}`).forEach((line) => log(line));
+      }
     });
 
-    const text = JSON.stringify(report, null, 2);
-    try {
-      await navigator.clipboard.writeText(text);
-      log('诊断 JSON 已复制到剪贴板，可直接粘贴反馈');
-    } catch (err) {
-      console.log('[FVC诊断]', text);
-      log('剪贴板不可用，已输出到控制台');
+    const rows = findRows();
+    log(`findRows()：${rows.length} 行`);
+    if (!rows.length) {
+      log('若 canvas 大于 0，说明表格是画布渲染，当前的 DOM 定位方式不适用。');
+      log('若 iframe 可访问，请看帧内的语义属性与滚动容器结论。');
     }
-    console.log('[FVC诊断]', report);
+
+    const report = { version: VERSION, url: location.href, rows: rows.length, frames: frames.length };
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(report, null, 2));
+      log('已复制摘要到剪贴板；完整结论看上面几行');
+    } catch (err) {
+      console.log('[FVC诊断]', report);
+    }
   }
 
   // ------------------------------------------------------------------ 面板
