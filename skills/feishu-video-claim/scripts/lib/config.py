@@ -25,10 +25,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "field_status": "标注状态",
     "field_id": "文本",
     "claim_name": "",
-    "mode": "range",
-    "min_seconds": 8,
-    "max_seconds": 12,
-    "top_n": 10,
+    "open_id": "",
+    "min_seconds": 0,
+    "max_seconds": 60,
     "max_claims_per_run": 10,
     "keep_videos": False,
 }

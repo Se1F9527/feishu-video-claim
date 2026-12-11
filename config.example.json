@@ -2,13 +2,12 @@
   "base_token": "",
   "table_id": "",
   "field_video": "视频附件",
-  "field_annotator": "标注者",
-  "field_id": "任务序号",
+  "field_annotator": "标注员",
+  "field_time": "标注时间",
+  "field_status": "标注状态",
+  "field_id": "文本",
   "claim_name": "",
-  "mode": "range",
-  "min_seconds": 8,
-  "max_seconds": 12,
-  "top_n": 10,
+  "open_id": "",
   "max_claims_per_run": 10,
   "keep_videos": false
 }

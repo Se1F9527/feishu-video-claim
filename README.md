@@ -134,7 +134,7 @@ https://xxx.feishu.cn/base/bascnxxxxxxxxx?table=tblxxxxxxxx
 之后要改阈值或模式，不必再带地址：
 
 ```bash
-python $SKILL init --mode shortest --top-n 5          # 改成最短优先取 5 条
+python $SKILL init --max 10                          # 以后只考虑 10 秒以内的
 python $SKILL init --mode range --min 6 --max 10      # 改成 6–10 秒
 ```
 
@@ -176,8 +176,9 @@ python $SKILL init --mode range --min 6 --max 10      # 改成 6–10 秒
 SKILL=skills/feishu-video-claim/scripts/main.py
 python $SKILL probe
 python $SKILL stats
-python $SKILL stats --min 8 --max 12          # 试算命中数，不写表python $SKILL claim --mode shortest --top-n 5 # 预演，不写表
-python $SKILL claim --mode shortest --top-n 5 --yes
+python $SKILL stats --min 8 --max 12          # 试算命中数，不写表
+python $SKILL claim --count 5                 # 预演：列前 5 条，不写表
+python $SKILL claim --count 5 --yes           # 确认写入
 python $SKILL claim --mode range --min 6 --max 10 --limit 3 --yes
 python $SKILL claim --yes --watch 120         # 守候新任务
 python $SKILL rollback                        # 预演撤回
@@ -207,10 +208,11 @@ Windows PowerShell 下把 `$SKILL` 换成完整路径并加引号，例如
 .trae-plugin/plugin.json          插件清单（客户端相关，方式二才需要）
 skills/feishu-video-claim/        技能本体（与客户端无关，方式一/三只需要这一层）
   SKILL.md                        触发词、意图映射、执行规程
-  scripts/main.py                 五个动作的入口
+  scripts/main.py                 六个动作的入口
   scripts/lib/config.py           配置与数据目录
   scripts/lib/lark.py             lark-cli 调用封装
-  scripts/lib/duration.py         时长解析（mp4 mvhd + ffprobe 兜底）
+  scripts/lib/media.py            Range 只读元数据测时长（零下载）
+  scripts/lib/duration.py         整包解析兜底（mp4 mvhd + ffprobe）
 userscript/feishu-video-claim.user.js  油猴脚本（接口不可用时使用）
 tests/test_core.py                本地测试（不需要飞书授权）
 config.example.json               配置模板

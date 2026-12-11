@@ -3,7 +3,7 @@ name: feishu-video-claim
 description: "飞书多维表格视频标注任务助手——读取标注者为空的任务、下载附件测量视频时长、按秒数区间或最短优先筛选，并把姓名回写到标注者列。当用户提到飞书多维表格、视频标注任务、抢标注任务、按视频时长挑任务、认领任务时使用。"
 license: MIT
 metadata:
-  version: 0.1.1
+  version: 0.4.0
 ---
 
 # 飞书视频任务认领
@@ -72,9 +72,8 @@ PowerShell 下路径要加引号。五个动作：`init`、`probe`、`stats`、`
 | 参数 | 含义 |
 |---|---|
 | `--mode range` | 按时长区间筛（默认） |
-| `--mode shortest` | 忽略上限，取最短的 `--top-n` 条；`--min` 作为地板，可排除 1–2 秒的空片 |
-| `--min` / `--max` | 秒数阈值，覆盖配置文件 |
-| `--top-n` | shortest 模式取几条 |
+| `--count N` | 要写几条（按时长升序取前 N 条） |
+| `--max N` | 只考虑 N 秒以内的（`durations --max` 则用于列出） |
 | `--limit` | 本轮最多写几条 |
 | `--yes` | 真正写入；不加即预演 |
 | `--refresh` | 忽略缓存重新下载测量 |
@@ -106,7 +105,7 @@ PowerShell 下路径要加引号。五个动作：`init`、`probe`、`stats`、`
 
 ## 常见问题
 
-- **一条都没命中**：先 `stats` 看真实分布，再用 `--min/--max` 试算或改用 `--mode shortest`。
+- **一条都没命中**：先跑 `durations` 看真实时长分布，再用 `--max` 放宽或提高 `--count`。
 - **大量"时长未知"**：附件可能不是 mp4/mov，装 ffmpeg（提供 ffprobe）后可兜底解析。
 - **"下载失败"**：多为该附件无下载权限，或附件已被移出。
 - **授权失效**：重新 `lark-cli config init` 扫码。

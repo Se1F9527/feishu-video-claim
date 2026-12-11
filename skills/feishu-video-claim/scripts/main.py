@@ -134,13 +134,8 @@ def cmd_init(args: argparse.Namespace) -> int:
         cfg["field_annotator"] = args.annotator
     if args.id_field:
         cfg["field_id"] = args.id_field
-    if args.mode:
-        cfg["mode"] = args.mode
-    for key, value in (("min_seconds", args.min_seconds), ("max_seconds", args.max_seconds)):
-        if value is not None:
-            cfg[key] = value
-    if args.top_n is not None:
-        cfg["top_n"] = args.top_n
+    if args.max_seconds is not None:
+        cfg["max_seconds"] = args.max_seconds
     if args.limit is not None:
         cfg["max_claims_per_run"] = args.limit
 
@@ -943,10 +938,7 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--video", help="视频附件列名")
     init.add_argument("--annotator", help="标注者列名")
     init.add_argument("--id", dest="id_field", help="任务标识列名")
-    init.add_argument("--mode", choices=["range", "shortest"], help="筛选模式")
-    init.add_argument("--min", dest="min_seconds", type=float, help="最小时长（秒）")
-    init.add_argument("--max", dest="max_seconds", type=float, help="最大时长（秒）")
-    init.add_argument("--top-n", dest="top_n", type=int, help="shortest 模式取几条")
+    init.add_argument("--max", dest="max_seconds", type=float, help="只考虑 N 秒以内的")
     init.add_argument("--limit", type=int, help="单轮最多写几条")
     init.set_defaults(func=cmd_init)
 
