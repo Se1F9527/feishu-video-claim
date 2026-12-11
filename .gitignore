@@ -1,6 +1,7 @@
 # 真实配置与运行数据都在用户目录，不进仓库
 config.json
 data/
+out/
 _tmp/
 *.log
 *.ndjson

@@ -1,6 +1,6 @@
 {
   "name": "feishu-video-claim",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "description": "飞书多维表格视频标注任务助手：测量附件视频时长，按区间或最短优先筛选，并把姓名回写到标注者列。",
   "author": {
     "name": "Se1F9527",

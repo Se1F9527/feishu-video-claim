@@ -21,13 +21,14 @@ import json
 import shutil
 import statistics
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from lib import config, duration, lark  # noqa: E402
+from lib import config, duration, lark, media  # noqa: E402
 
 FIELD_TYPES = {
     1: "多行文本",
@@ -113,8 +114,13 @@ def cmd_init(args: argparse.Namespace) -> int:
         try:
             base_token, table_id = config.parse_table_url(args.url)
         except config.UrlError as exc:
-            say(str(exc))
-            return 1
+            # 知识库链接（/wiki/）里没有 base_token，交给服务端解析
+            resolved = lark.resolve_url(args.url)
+            if not resolved:
+                say(str(exc))
+                say("另外尝试服务端解析也没有成功，请确认链接可访问、且已授权。")
+                return 1
+            base_token, table_id = resolved
     else:
         # 已配置过表格，这次只是来改阈值/姓名，沿用原表格
         base_token, table_id = cfg["base_token"], cfg["table_id"]
@@ -254,6 +260,7 @@ def cmd_probe(args: argparse.Namespace) -> int:
             cfg["table_id"],
             [cfg["field_video"], cfg["field_annotator"]],
             limit=3,
+            max_pages=1,
         )
     except lark.LarkError as exc:
         say(f"读取样本记录失败：{exc}")
@@ -285,17 +292,36 @@ def cmd_probe(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- collect
 
 
-def collect_targets(cfg: dict, refresh: bool = False) -> list[dict]:
+def collect_targets(cfg: dict, refresh: bool = False, limit: int | None = None) -> list[dict]:
     """拉取所有标注者为空的记录，并测量附件时长。"""
     base_token, table_id = cfg["base_token"], cfg["table_id"]
     wanted = [cfg["field_video"], cfg["field_annotator"]]
     if cfg.get("field_id"):
         wanted.append(cfg["field_id"])
 
-    records = lark.list_records(base_token, table_id, wanted)
+    # 服务端先筛掉已认领的，避免把整张表拉到本地
+    records = lark.list_records(
+        base_token,
+        table_id,
+        wanted,
+        filter_json={"logic": "and", "conditions": [[cfg["field_annotator"], "empty"]]},
+    )
     cache = config.load_cache()
-    dirs = config.ensure_dirs()
+    # lark-cli 的 --output 只允许落在工作目录 / 系统临时目录 / ~/files，这里用系统临时目录
+    download_dir = Path(tempfile.mkdtemp(prefix="lvc_vid_"))
     targets: list[dict] = []
+
+    # 限流：按附件体积从小到大，只测前 N 条（体积与时长弱相关，但小体积里短片的概率更高）
+    allowed: set[str] | None = None
+    if limit:
+        sized = []
+        for record in records:
+            files = lark.attachments(record["fields"].get(cfg["field_video"]))
+            if files:
+                sized.append((files[0].get("size", 0), record["record_id"]))
+        sized.sort()
+        allowed = {record_id for _, record_id in sized[:limit]}
+        say(f"按体积升序只测前 {len(allowed)} 条（共 {len(sized)} 条有附件）")
 
     for record in records:
         fields = record["fields"]
@@ -313,6 +339,7 @@ def collect_targets(cfg: dict, refresh: bool = False) -> list[dict]:
             "duration": None,
             "error": "",
             "extra_files": 0,
+            "size_mb": 0,
         }
 
         files = lark.attachments(fields.get(cfg["field_video"]))
@@ -324,6 +351,7 @@ def collect_targets(cfg: dict, refresh: bool = False) -> list[dict]:
         item["attachment"] = files[0]["name"]
         item["file_token"] = files[0]["file_token"]
         item["extra_files"] = max(0, len(files) - 1)
+        item["size_mb"] = round(files[0].get("size", 0) / 1024 / 1024, 1)
 
         key = f"{record['record_id']}:{item['file_token']}"
         cached = cache.get(key)
@@ -333,8 +361,13 @@ def collect_targets(cfg: dict, refresh: bool = False) -> list[dict]:
             targets.append(item)
             continue
 
+        if allowed is not None and record["record_id"] not in allowed:
+            item["error"] = "本轮未测（超出条数上限）"
+            targets.append(item)
+            continue
+
         path = lark.download_attachment(
-            base_token, table_id, record["record_id"], item["file_token"], dirs["tmp"]
+            base_token, table_id, record["record_id"], item["file_token"], download_dir
         )
         if not path:
             item["error"] = "下载失败"
@@ -354,6 +387,8 @@ def collect_targets(cfg: dict, refresh: bool = False) -> list[dict]:
         targets.append(item)
 
     config.save_cache(cache)
+    if not cfg.get("keep_videos"):
+        shutil.rmtree(download_dir, ignore_errors=True)
     return targets
 
 
@@ -361,13 +396,14 @@ def write_report(targets: list[dict], filename: str) -> Path:
     path = config.ensure_dirs()["reports"] / filename
     with path.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["记录ID", "任务标识", "时长(秒)", "附件", "附件数", "读取结果"])
+        writer.writerow(["记录ID", "任务标识", "时长(秒)", "体积(MB)", "附件", "附件数", "读取结果"])
         for item in targets:
             writer.writerow(
                 [
                     item["record_id"],
                     item["label"],
                     "" if item["duration"] is None else item["duration"],
+                    item.get("size_mb", ""),
                     item["attachment"],
                     item["extra_files"] + 1 if item["attachment"] else 0,
                     item["error"] or "已读取",
@@ -419,7 +455,7 @@ def cmd_stats(args: argparse.Namespace) -> int:
         return 1
 
     say("正在读取未标注记录并测量时长（只读，不写表）…")
-    targets = collect_targets(cfg, refresh=args.refresh)
+    targets = collect_targets(cfg, refresh=args.refresh, limit=args.limit)
     report = write_report(targets, "duration_stats.csv")
 
     measured = [item for item in targets if item["duration"] is not None]
@@ -737,6 +773,115 @@ def cmd_rollback(args: argparse.Namespace) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------- durations
+
+
+def cmd_durations(args: argparse.Namespace) -> int:
+    """列出「标注员 / 标注时间 / 标注状态」全为空的记录，并测出视频时长。
+
+    只读：用 HTTP Range 取文件头尾几十 KB 解析 mvhd，不下载完整视频。
+    """
+    cfg = config.load()
+    if config.missing_required(cfg):
+        say(f"配置不完整，缺少：{', '.join(config.missing_required(cfg))}")
+        return 1
+
+    base_token, table_id = cfg["base_token"], cfg["table_id"]
+    annotator = cfg["field_annotator"]
+    time_field = cfg.get("field_time")
+    status_field = cfg.get("field_status")
+
+    conditions = [[annotator, "empty"]]
+    if not args.any_state:
+        if time_field:
+            conditions.append([time_field, "empty"])
+        if status_field:
+            conditions.append([status_field, "empty"])
+
+    wanted = [cfg["field_video"], annotator, cfg["field_id"]]
+    for extra in (time_field, status_field):
+        if extra and extra not in wanted:
+            wanted.append(extra)
+
+    say("正在读取记录（只读）…")
+    rows = lark.list_records(
+        base_token, table_id, wanted, filter_json={"logic": "and", "conditions": conditions}
+    )
+    condition_text = "标注员为空" if args.any_state else "标注员/标注时间/标注状态都为空"
+    say(f"{condition_text}：{len(rows)} 条")
+
+    candidates = []
+    empty_rows = []
+    for row in rows:
+        fields = row["fields"]
+        files = lark.attachments(fields.get(cfg["field_video"]))
+        label = lark.cell_text(fields.get(cfg["field_id"])) or row["record_id"]
+        if not files:
+            empty_rows.append(label)
+            continue
+        candidates.append(
+            {
+                "record_id": row["record_id"],
+                "label": label,
+                "file_token": files[0]["file_token"],
+                "size": files[0].get("size", 0),
+                "size_mb": round(files[0].get("size", 0) / 1024 / 1024, 1),
+            }
+        )
+
+    say(f"有视频附件：{len(candidates)} 条｜无附件：{len(empty_rows)} 条")
+
+    cache = config.load_cache()
+    measured = []
+    if args.limit:
+        candidates = sorted(candidates, key=lambda item: item["size"])[: args.limit]
+        say(f"按体积升序只测前 {len(candidates)} 条")
+    for index, item in enumerate(candidates, start=1):
+        key = f"{item['record_id']}:{item['file_token']}"
+        cached = cache.get(key)
+        if cached and not args.refresh:
+            item["duration"] = cached.get("duration")
+            item["how"] = cached.get("how", "缓存")
+        else:
+            seconds, how = media.duration_seconds(item["file_token"], table_id, item["size"])
+            item["duration"] = seconds
+            item["how"] = how
+            cache[key] = {"duration": seconds, "how": how, "name": item["label"]}
+        say(
+            f"  {index:>2}/{len(candidates)}  {item['size_mb']:>6}MB  "
+            f"{('%.2fs' % item['duration']) if item['duration'] else '—':>8}  {item['label']}"
+        )
+        measured.append(item)
+
+    config.save_cache(cache)
+
+    ok = sorted([i for i in measured if i["duration"] is not None], key=lambda i: i["duration"])
+    report = config.ensure_dirs()["reports"] / "durations.csv"
+    with report.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["序号", "时长(秒)", "体积(MB)", "任务标识", "记录ID", "读取方式"])
+        for index, item in enumerate(ok, start=1):
+            writer.writerow(
+                [index, item["duration"], item["size_mb"], item["label"], item["record_id"], item["how"]]
+            )
+
+    say("")
+    say(f"== 按时长升序（{len(ok)}/{len(candidates)} 条测出）==")
+    for index, item in enumerate(ok, start=1):
+        say(f"  {index:>2}. {item['duration']:>6}s  {item['size_mb']:>7}MB  {item['label']}")
+    say("")
+    say(f"明细：{report}")
+    if empty_rows:
+        say(f"另有 {len(empty_rows)} 条没有附件，未计入")
+
+    if args.max_seconds is not None:
+        chosen = [i for i in ok if i["duration"] <= args.max_seconds]
+        say(f"时长 ≤ {args.max_seconds}s：{len(chosen)} 条")
+        for item in chosen:
+            say(f"  {item['duration']}s  {item['label']}")
+    return 0
+
+
 # --------------------------------------------------------------------------- cli
 
 
@@ -760,6 +905,13 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--limit", type=int, help="单轮最多写几条")
     init.set_defaults(func=cmd_init)
 
+    durations = sub.add_parser("durations", help="列出三字段全空的记录并测时长（只读，不下载视频）")
+    durations.add_argument("--any-state", action="store_true", help="只按标注员为空筛选")
+    durations.add_argument("--limit", type=int, help="只测体积最小的 N 条")
+    durations.add_argument("--max", dest="max_seconds", type=float, help="额外列出时长不超过 N 秒的")
+    durations.add_argument("--refresh", action="store_true", help="忽略缓存重新读取")
+    durations.set_defaults(func=cmd_durations)
+
     probe = sub.add_parser("probe", help="字段与授权体检（只读）")
     probe.set_defaults(func=cmd_probe)
 
@@ -767,6 +919,7 @@ def build_parser() -> argparse.ArgumentParser:
     stats.add_argument("--min", dest="min_seconds", type=float, help="试算用的最小时长（秒）")
     stats.add_argument("--max", dest="max_seconds", type=float, help="试算用的最大时长（秒）")
     stats.add_argument("--refresh", action="store_true", help="忽略缓存，重新下载测量")
+    stats.add_argument("--limit", type=int, help="只测体积最小的 N 条（省流量）")
     stats.set_defaults(func=cmd_stats)
 
     claim = sub.add_parser("claim", help="筛选并回写姓名（默认只预演）")

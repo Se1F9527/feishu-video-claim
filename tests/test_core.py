@@ -14,7 +14,7 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "feishu-video-claim" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from lib import config, duration, lark  # noqa: E402
+from lib import config, duration, lark, media  # noqa: E402
 
 
 def box(kind: bytes, payload: bytes) -> bytes:
@@ -179,6 +179,35 @@ class GetRecordsTests(unittest.TestCase):
         self.assertEqual(fake.calls, [])
 
 
+class MvhdParseTests(unittest.TestCase):
+    """Range 方案的核心：只靠一段字节算出时长。"""
+
+    def test_v0_from_raw_bytes(self):
+        # 头部 8 字节盒头 + 4 字节版本/标志 + 8 字节时间字段 + timescale + duration
+        blob = b"\x00\x00\x00\x6c" + b"mvhd" + bytes([0, 0, 0, 0]) + b"\x00" * 8
+        blob += struct.pack(">I", 1000) + struct.pack(">I", 3440) + b"\x00" * 80
+        self.assertEqual(media.parse_mvhd(blob), (1000, 3440))
+
+    def test_v1_from_raw_bytes(self):
+        blob = b"\x00\x00\x00\x78" + b"mvhd" + bytes([1, 0, 0, 0]) + b"\x00" * 16
+        blob += struct.pack(">I", 90000) + struct.pack(">Q", 2250000) + b"\x00" * 80
+        self.assertEqual(media.parse_mvhd(blob), (90000, 2250000))
+
+    def test_no_mvhd(self):
+        self.assertIsNone(media.parse_mvhd(b"ftypisom" + b"\x00" * 200))
+
+    def test_zero_timescale_is_skipped(self):
+        blob = b"mvhd" + bytes([0, 0, 0, 0]) + b"\x00" * 8 + struct.pack(">I", 0) + struct.pack(">I", 100)
+        blob += struct.pack(">I", 1000) + struct.pack(">I", 5000)
+        blob += b"mvhd" + bytes([0, 0, 0, 0]) + b"\x00" * 8 + struct.pack(">I", 1000) + struct.pack(">I", 5000)
+        self.assertEqual(media.parse_mvhd(blob), (1000, 5000))
+
+    def test_missing_token_is_explicit(self):
+        with mock.patch.dict("os.environ", {"LARKSUITE_CLI_USER_ACCESS_TOKEN": ""}):
+            with self.assertRaises(media.TokenMissing):
+                media.access_token()
+
+
 class CellValueTests(unittest.TestCase):
     def test_cell_text_shapes(self):
         self.assertEqual(lark.cell_text(None), "")
@@ -187,8 +216,8 @@ class CellValueTests(unittest.TestCase):
         self.assertEqual(lark.cell_text([{"name": "李四"}, " 王五 "]), "李四 王五")
 
     def test_attachments(self):
-        files = lark.attachments([{"file_token": "tok1", "name": "a.mp4"}, {"name": "no token"}])
-        self.assertEqual(files, [{"file_token": "tok1", "name": "a.mp4"}])
+        files = lark.attachments([{"file_token": "tok1", "name": "a.mp4", "size": 2048}, {"name": "no token"}])
+        self.assertEqual(files, [{"file_token": "tok1", "name": "a.mp4", "size": 2048}])
         self.assertEqual(lark.attachments(None), [])
 
 

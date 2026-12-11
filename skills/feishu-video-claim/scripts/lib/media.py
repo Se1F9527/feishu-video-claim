@@ -1,0 +1,125 @@
+"""只读视频元数据测量时长（HTTP Range，不下载整片）。
+
+原理
+----
+mp4 的时长写在 ``moov.mvhd`` 里，一共只有两个整数：``timescale`` 和 ``duration``，
+时长 = duration / timescale。这段元数据要么在文件头（faststart），要么在文件尾，
+所以只需要取头/尾几十 KB。
+
+飞书媒体下载接口支持 HTTP Range（返回 206 与 Content-Range），因此可以只取那一段。
+多维表格附件必须带 ``extra={"bitablePerm":{"tableId":...}}``，否则返回 400。
+
+前提
+----
+需要环境变量 ``LARKSUITE_CLI_USER_ACCESS_TOKEN``（由飞书插件注入）。
+脱离该环境时抛 ``TokenMissing``，由调用方提示改用下载兜底。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import struct
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DEFAULT_HOST = "https://open.feishu.cn"
+HEAD_BYTES = 128 * 1024
+TAIL_SPANS = (512 * 1024, 2 * 1024 * 1024)
+TIMEOUT = 120
+
+
+class TokenMissing(RuntimeError):
+    """缺少用户访问令牌，无法直接请求媒体地址。"""
+
+
+class MediaError(RuntimeError):
+    """媒体请求失败。"""
+
+
+def access_token() -> str:
+    token = (os.environ.get("LARKSUITE_CLI_USER_ACCESS_TOKEN") or "").strip()
+    if not token:
+        raise TokenMissing(
+            "缺少环境变量 LARKSUITE_CLI_USER_ACCESS_TOKEN。\n"
+            "在 Trae + 飞书插件环境里它会自动注入；纯命令行下请改用 --download 兜底。"
+        )
+    return token
+
+
+def _extra(table_id: str) -> str:
+    payload = json.dumps({"bitablePerm": {"tableId": table_id}}, separators=(",", ":"))
+    return urllib.parse.quote(payload)
+
+
+def partial_read(file_token: str, table_id: str, start: int, end: int, timeout: int = TIMEOUT) -> bytes:
+    """读取 [start, end] 闭区间的字节。"""
+    url = f"{DEFAULT_HOST}/open-apis/drive/v1/medias/{file_token}/download?extra={_extra(table_id)}"
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {access_token()}",
+            "Range": f"bytes={start}-{end}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.read()
+    except urllib.error.HTTPError as exc:
+        raise MediaError(f"HTTP {exc.code}（{file_token}）") from exc
+    except (urllib.error.URLError, TimeoutError) as exc:
+        raise MediaError(f"请求失败：{exc}") from exc
+
+
+def parse_mvhd(buffer: bytes) -> tuple[int, int] | None:
+    """在字节流里找 mvhd，返回 (timescale, duration)；找不到返回 None。"""
+    position = 0
+    while True:
+        index = buffer.find(b"mvhd", position)
+        if index < 0:
+            return None
+        body = index + 4
+        if body + 1 > len(buffer):
+            return None
+        version = buffer[body]
+        need = 32 if version == 1 else 20
+        if body + need > len(buffer):
+            return None
+        try:
+            if version == 1:
+                timescale = struct.unpack(">I", buffer[body + 20 : body + 24])[0]
+                duration = struct.unpack(">Q", buffer[body + 24 : body + 32])[0]
+            else:
+                timescale = struct.unpack(">I", buffer[body + 12 : body + 16])[0]
+                duration = struct.unpack(">I", buffer[body + 16 : body + 20])[0]
+        except struct.error:
+            return None
+        if timescale > 0 and duration not in (0, 0xFFFFFFFF):
+            return timescale, duration
+        position = index + 4
+
+
+def duration_seconds(file_token: str, table_id: str, size: int) -> tuple[float | None, str]:
+    """返回 (时长秒, 命中位置说明)。失败时时长为 None。"""
+    if size <= 0:
+        return None, "缺少体积"
+
+    try:
+        head = partial_read(file_token, table_id, 0, HEAD_BYTES - 1)
+    except MediaError as exc:
+        return None, str(exc)
+    hit = parse_mvhd(head)
+    if hit:
+        return round(hit[1] / hit[0], 2), "头部"
+
+    for span in TAIL_SPANS:
+        start = max(0, size - span)
+        try:
+            tail = partial_read(file_token, table_id, start, size - 1)
+        except MediaError:
+            continue
+        hit = parse_mvhd(tail)
+        if hit:
+            return round(hit[1] / hit[0], 2), f"尾部{span // 1024}KB"
+    return None, "未找到 mvhd"

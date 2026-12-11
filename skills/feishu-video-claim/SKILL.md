@@ -33,6 +33,9 @@ PowerShell 下路径要加引号。五个动作：`init`、`probe`、`stats`、`
 
 | 用户说 | 执行 |
 |---|---|
+| **这些视频都多长 / 按时长排序任务** | **`durations`（只读，不下载视频）** |
+| 只要 10 秒以内的 | `durations --max 10` |
+| 顺便算上「标注时间/状态非空」的 | `durations --any-state` |
 | 帮我配置 / 绑定这张表 / 我叫某某 | `init --url <表格地址> --name <姓名>` |
 | 体检 / 检查配置 / 能不能用 | `probe` |
 | 看看空着的任务都多长 | `stats` |
@@ -83,6 +86,15 @@ PowerShell 下路径要加引号。五个动作：`init`、`probe`、`stats`、`
 - `reports/candidates.csv`：上次预演的候选清单；
 - `logs/claim_YYYYMMDD.log`：JSONL 日志，`rollback` 依赖它；
 - `cache.json`：已测过的时长缓存，避免重复下载。
+
+## 时长怎么来的（durations）
+
+不下载视频：飞书媒体下载接口支持 HTTP Range，脚本只取文件头 128KB 或尾 512KB，
+解析 mp4 的 `moov.mvhd`（`duration / timescale`）得到秒数。单条约 0.5–0.6MB。
+
+- 需要环境变量 `LARKSUITE_CLI_USER_ACCESS_TOKEN`（Trae + 飞书插件环境自动注入）；
+- 缺失时脚本会明确报错，此时改用 `stats --limit` 走下载兜底；
+- 结果按 `记录ID:file_token` 缓存，重跑不重复读。
 
 ## 接口不可用时
 

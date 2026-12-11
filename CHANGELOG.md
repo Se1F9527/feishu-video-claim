@@ -1,6 +1,29 @@
 # CHANGELOG
 
-## 0.2.0
+## 0.4.0
+
+### 新增
+
+- `durations` 子命令：列出「标注员 / 标注时间 / 标注状态」全为空的记录，并测出视频时长。
+  - **不下载视频**：用 HTTP Range 只取文件头 128KB 或尾 512KB，解析 mp4 的 `moov.mvhd`
+    （`duration / timescale`），单条约 0.5–0.6MB；37 条约 24MB，而整包下载要 2.36GB。
+  - 需要 `LARKSUITE_CLI_USER_ACCESS_TOKEN`（飞书插件注入）；缺失时明确报错，并提示改用下载兜底。
+  - 结果按 `记录ID:file_token` 缓存；输出按时长升序，并写出 `data/reports/durations.csv`。
+  - 参数：`--any-state`（只按标注员为空筛）、`--limit`（只测体积最小的 N 条）、`--max`（列出 N 秒内的）。
+
+### 变更
+
+- 配置默认值按真实表格校准：`标注员`（人员字段）、`标注时间`、`标注状态`、`文本`。
+- `init` 支持知识库链接：自己解析不出 token 时回退到 `base +url-resolve`。
+- `list_records` 支持服务端 `--filter-json` 下推，并新增 `max_pages`，避免 limit 很小时反复翻页。
+
+### 经验记录
+
+- 该表为**画布渲染**：DOM 无行/单元格、无开放 shadow 宿主，页面脚本无法定位目标。
+- 数据经 `/im/gateway/` **protobuf** 传输，抓 HTTP 拿不到记录 JSON。
+- 附件 `size` 与时长相关性仅 ρ≈0.61（16MB 的片子 19 秒、281MB 的 26 秒），**不能代替时长**。
+
+## 0.3.2
 
 ### 新增
 

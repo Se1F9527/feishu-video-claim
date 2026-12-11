@@ -117,6 +117,25 @@ def _deep_find(node: Any, key: str) -> Any:
     return None
 
 
+def resolve_url(url: str) -> tuple[str, str] | None:
+    """用 +url-resolve 把 /wiki/ 或 /base/ 链接解析成 (base_token, table_id)。
+
+    知识库链接里没有 base_token，只有 node token，必须由服务端解析。
+    """
+    data = run_json(
+        ["base", "+url-resolve", "--url", url, "--as", "user"],
+        timeout=120,
+    )
+    if not isinstance(data, dict) or data.get("ok") is False:
+        return None
+    body = data.get("data") or {}
+    base_token = body.get("base_token")
+    table_id = body.get("table_id") or body.get("block_id")
+    if not base_token or not table_id:
+        return None
+    return str(base_token), str(table_id)
+
+
 def list_fields(base_token: str, table_id: str) -> list[dict[str, Any]]:
     data = run_json(
         [
@@ -202,6 +221,8 @@ def list_records(
     table_id: str,
     field_names: list[str],
     limit: int = 2000,
+    max_pages: int = 50,
+    filter_json: dict | None = None,
 ) -> list[dict[str, Any]]:
     """拉取记录。ndjson 输出到临时文件，避免长文本占满对话上下文。"""
     records: list[dict[str, Any]] = []
@@ -209,7 +230,7 @@ def list_records(
     offset = 0
     with tempfile.TemporaryDirectory(prefix="lvc_") as tmp:
         work_dir = Path(tmp)
-        for _ in range(50):  # 极端情况下防止死循环
+        for _ in range(max_pages):  # 防止死循环
             out_name = f"records_{offset}.ndjson"
             args = [
                 "base",
@@ -230,6 +251,8 @@ def list_records(
                 "--as",
                 "user",
             ]
+            if filter_json:
+                args.extend(["--filter-json", json.dumps(filter_json, ensure_ascii=False)])
             for name in field_names:
                 args.extend(["--field-id", name])
             stdout = run(args, cwd=str(work_dir))
@@ -389,5 +412,8 @@ def attachments(value: Any) -> list[dict[str, str]]:
         if not isinstance(token, str) or not token:
             continue
         name = item.get("name") or item.get("file_name") or token
-        result.append({"file_token": token, "name": str(name)})
+        size = item.get("size")
+        result.append(
+            {"file_token": token, "name": str(name), "size": int(size) if isinstance(size, (int, float)) else 0}
+        )
     return result

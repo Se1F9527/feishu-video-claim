@@ -12,6 +12,7 @@
 |---|---|---|
 | `init` | 用表格地址生成配置并校验列名 | 否 |
 | `probe` | 字段与授权体检，打印真实字段清单 | 否 |
+| **`durations`** | **列出三字段全空的记录并测时长，只读不下载视频** | 否 |
 | `stats` | 只读统计：条数、直方图、中位数、分位数、最短 10 条、阈值试算 | 否 |
 | `claim` | 按区间或最短优先筛选并回写姓名，默认只预演 | 需 `--yes` |
 | `rollback` | 按日志撤回自己写过的内容，只清「值仍是你」的格子 | 需 `--yes` |
@@ -20,6 +21,25 @@
 
 - `range`：时长落在 `[min_seconds, max_seconds]` 内才算候选；
 - `shortest`：不看上限，直接取最短的 `top_n` 条，`min_seconds` 当地板排除空片。
+
+## 时长怎么测（不下载视频）
+
+`durations` 不下载附件：飞书媒体下载接口支持 HTTP `Range`，只取文件头 128KB 或尾 512KB，
+解析 mp4 的 `moov.mvhd`（`duration / timescale`）。
+
+| 方式 | 读取量 | 结果 |
+|---|---|---|
+| 完整下载 37 条 | 2.36 GB | 精确 |
+| **Range 只读元数据** | **约 24 MB** | 与下载解析结果完全一致 |
+
+依赖环境变量 `LARKSUITE_CLI_USER_ACCESS_TOKEN`（飞书插件注入）。缺失时明确报错，
+可用 `stats --limit N` 走下载兜底。
+
+```bash
+python $SKILL durations              # 三字段全空的记录，按时长升序
+python $SKILL durations --max 10     # 额外列出 10 秒内的
+python $SKILL durations --limit 10   # 只测体积最小的 10 条
+```
 
 ## 两条路线
 
