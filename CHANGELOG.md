@@ -1,5 +1,20 @@
 # CHANGELOG
 
+## 0.6.0
+
+### 精简：只保留 Range 只读元数据方案
+
+按要求删除其余实现，仓库只保留一条测时长路径：
+
+- 删除油猴脚本 `userscript/`（画布渲染下不可用）；
+- 删除整包解析模块 `lib/duration.py`（mp4 全文件解析 + ffprobe 兜底）；
+- 删除 `stats` 子命令及其下载测时长链路（`collect_targets`、`write_report`、直方图与分位数试算）；
+- 删除 `docs/方案书.md`（描述的是已废弃的多路线设计）；
+- 移除配置项 `keep_videos`、`min_seconds`，参数统一为 `--count` / `--max`。
+
+保留的五个动作：`init`、`probe`、`durations`、`claim`、`rollback`。
+时长一律由 `lib/media.py` 通过 HTTP Range 读取 `moov.mvhd`，单条约 0.5–0.6MB，不下载视频。
+
 ## 0.5.0
 
 ### 更名

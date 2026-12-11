@@ -14,53 +14,11 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "feishu-video-pick" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from lib import config, duration, lark, media  # noqa: E402
+from lib import config, lark, media  # noqa: E402
 
 
 def box(kind: bytes, payload: bytes) -> bytes:
     return struct.pack(">I", len(payload) + 8) + kind + payload
-
-
-def make_mp4(timescale: int, ticks: int, version: int = 0) -> bytes:
-    """构造只含 ftyp + moov/mvhd 的最小 mp4，时长 = ticks / timescale 秒。"""
-    if version == 1:
-        # version(1) + flags(3) + creation(8) + modification(8) + timescale(4) + duration(8)
-        head = bytes([1, 0, 0, 0]) + struct.pack(">QQIQ", 0, 0, timescale, ticks)
-    else:
-        head = bytes([0, 0, 0, 0]) + struct.pack(">IIII", 0, 0, timescale, ticks)
-    return box(b"ftyp", b"isom" + struct.pack(">I", 512) + b"isomiso2mp41") + box(
-        b"moov", box(b"mvhd", head + b"\x00" * 80)
-    )
-
-
-class DurationTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.dir = Path(self.tmp.name)
-
-    def write(self, name: str, data: bytes) -> Path:
-        path = self.dir / name
-        path.write_bytes(data)
-        return path
-
-    def test_mvhd_v0(self):
-        self.assertAlmostEqual(duration.probe_duration(self.write("a.mp4", make_mp4(1000, 8260))), 8.26)
-
-    def test_mvhd_v1(self):
-        self.assertAlmostEqual(duration.probe_duration(self.write("b.mp4", make_mp4(1000, 12500, 1))), 12.5)
-
-    def test_odd_timescale(self):
-        self.assertAlmostEqual(duration.probe_duration(self.write("c.mp4", make_mp4(25000, 126000))), 5.04)
-
-    def test_broken_file_is_unknown(self):
-        self.assertIsNone(duration.probe_duration(self.write("d.mp4", b"not a real mp4")))
-
-    def test_missing_file_is_unknown(self):
-        self.assertIsNone(duration.probe_duration(self.dir / "nope.mp4"))
-
-    def test_unknown_duration_is_not_guessed(self):
-        self.assertIsNone(duration.probe_duration(self.write("e.mp4", make_mp4(1000, 0))))
 
 
 class ParseTableUrlTests(unittest.TestCase):

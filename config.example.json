@@ -8,6 +8,5 @@
   "field_id": "文本",
   "claim_name": "",
   "open_id": "",
-  "max_claims_per_run": 10,
-  "keep_videos": false
+  "max_claims_per_run": 10
 }

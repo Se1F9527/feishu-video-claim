@@ -29,7 +29,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "min_seconds": 0,
     "max_seconds": 60,
     "max_claims_per_run": 10,
-    "keep_videos": False,
 }
 
 REQUIRED_KEYS = ["base_token", "table_id", "field_video", "field_annotator", "claim_name"]
