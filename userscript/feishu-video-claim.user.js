@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         飞书多维表格 · 视频任务认领助手
 // @namespace    https://github.com/Se1F9527/feishu-video-claim
-// @version      0.2.4
+// @version      0.2.5
 // @description  在飞书多维表格里逐行打开附件视频读取时长，挑出短视频并把姓名回填到标注者列。纯前端模拟人工操作，不调用开放平台接口，不需要企业授权。
 // @author       Se1F9527
 // @match        https://*.feishu.cn/*
@@ -28,7 +28,7 @@
   const STORAGE_KEY = 'fvc:config';
   const LOG_KEY = 'fvc:log';
   const RESULT_KEY = 'fvc:result';
-  const VERSION = '0.2.4';
+  const VERSION = '0.2.5';
 
   // 注入标记：用来在控制台快速确认脚本是否在本页生效
   document.documentElement.setAttribute('data-fvc', VERSION);
@@ -92,23 +92,44 @@
 
   let workDoc = document;
 
-  function searchDocs() {
-    const list = [document];
-    document.querySelectorAll('iframe').forEach((frame) => {
+  function allRoots() {
+    const roots = [];
+    const queue = [document];
+    const seen = new Set();
+    while (queue.length) {
+      const root = queue.shift();
+      if (!root || seen.has(root)) continue;
+      seen.add(root);
+      roots.push(root);
+      let nodes;
       try {
-        if (frame.contentDocument) list.push(frame.contentDocument);
+        nodes = root.querySelectorAll('*');
       } catch (err) {
-        /* 跨域 iframe 无法访问 */
+        continue;
       }
-    });
-    return list;
+      nodes.forEach((el) => {
+        try {
+          if (el.shadowRoot) queue.push(el.shadowRoot);
+        } catch (err) {
+          /* 忽略 */
+        }
+        if (el.tagName === 'IFRAME') {
+          try {
+            if (el.contentDocument) queue.push(el.contentDocument);
+          } catch (err) {
+            /* 跨域 */
+          }
+        }
+      });
+    }
+    return roots;
   }
 
   function allVideos() {
     const found = [];
-    searchDocs().forEach((doc) => {
+    allRoots().forEach((root) => {
       try {
-        Array.from(doc.querySelectorAll('video')).forEach((video) => {
+        Array.from(root.querySelectorAll('video')).forEach((video) => {
           if (isVisible(video)) found.push(video);
         });
       } catch (err) {
@@ -125,29 +146,34 @@
   function findScroller() {
     const rows = findRows();
     if (!rows.length) return null;
-    const doc = workDoc;
     let node = rows[0].parentElement;
-    while (node && node !== doc.body) {
-      const style = doc.defaultView.getComputedStyle(node);
+    while (node) {
+      const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+      const style = view.getComputedStyle(node);
       if (/(auto|scroll)/.test(style.overflowY) && node.scrollHeight > node.clientHeight + 20) return node;
-      node = node.parentElement;
+      node = node.parentElement || (node.parentNode && node.parentNode.host) || null;
     }
     return null;
   }
 
   function findRows() {
-    for (const doc of searchDocs()) {
-      let rows = Array.from(doc.querySelectorAll('[data-row-id]'));
-      if (!rows.length) rows = Array.from(doc.querySelectorAll('[role="row"]'));
-      if (!rows.length) {
-        // 结构推断：含多个子元素、且内部出现 data-field-id 的容器
-        rows = Array.from(doc.querySelectorAll('div')).filter(
-          (el) => el.children.length >= 3 && el.querySelector('[data-field-id]')
-        );
+    for (const root of allRoots()) {
+      let rows = [];
+      try {
+        rows = Array.from(root.querySelectorAll('[data-row-id]'));
+        if (!rows.length) rows = Array.from(root.querySelectorAll('[role="row"]'));
+        if (!rows.length) {
+          // 结构推断：含多个子元素、且内部出现 data-field-id 的容器
+          rows = Array.from(root.querySelectorAll('div')).filter(
+            (el) => el.children.length >= 3 && el.querySelector('[data-field-id]')
+          );
+        }
+      } catch (err) {
+        continue;
       }
       const visible = rows.filter(isVisible);
       if (visible.length) {
-        workDoc = doc;
+        workDoc = root;
         return visible;
       }
     }
@@ -291,22 +317,30 @@
   }
 
   async function closePreview() {
-    const win = (workDoc && workDoc.defaultView) || window;
     for (const type of ['keydown', 'keyup']) {
-      const event = new KeyboardEvent(type, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true });
-      document.dispatchEvent(event);
-      try {
-        workDoc.dispatchEvent(
-          new workDoc.defaultView.KeyboardEvent(type, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true })
-        );
-      } catch (err) {
-        /* 忽略 */
-      }
+      allRoots().forEach((root) => {
+        try {
+          root.dispatchEvent(
+            new KeyboardEvent(type, { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true })
+          );
+        } catch (err) {
+          /* 忽略 */
+        }
+      });
     }
     await sleep(280);
     if (!allVideos().length) return;
 
-    const closers = Array.from(workDoc.querySelectorAll('[class*="close"],[aria-label*="关闭"],[aria-label*="Close"]'));
+    const closers = [];
+    allRoots().forEach((root) => {
+      try {
+        Array.from(root.querySelectorAll('[class*="close"],[aria-label*="关闭"],[aria-label*="Close"]')).forEach((el) => {
+          closers.push(el);
+        });
+      } catch (err) {
+        /* 忽略 */
+      }
+    });
     const button = closers.find(isVisible);
     if (button) {
       button.click();
@@ -576,6 +610,21 @@
     log('== 诊断 ==');
     describeDocument(document, '主页').forEach((line) => log(line));
 
+    const hosts = [];
+    const customs = new Set();
+    try {
+      document.querySelectorAll('*').forEach((el) => {
+        if (el.shadowRoot) hosts.push(el.tagName.toLowerCase());
+        const tag = el.tagName.toLowerCase();
+        if (tag.includes('-')) customs.add(tag);
+      });
+    } catch (err) {
+      /* 忽略 */
+    }
+    log(`开放 shadow 宿主：${hosts.length} 个 ${hosts.slice(0, 4).join(',')}`);
+    log(`自定义元素：${Array.from(customs).slice(0, 8).join(',') || '无'}`);
+    log(`可遍历根数：${allRoots().length}`);
+
     const frames = Array.from(document.querySelectorAll('iframe'));
     log(`iframe：${frames.length} 个`);
     frames.slice(0, 5).forEach((frame, index) => {
@@ -593,11 +642,10 @@
     });
 
     const rows = findRows();
-    log(`findRows()：${rows.length} 行${rows.length ? '' : '（含 iframe 内）'}`);
-    log(`生效文档：${workDoc === document ? '主页面' : 'iframe 内'}`);
+    log(`findRows()：${rows.length} 行`);
+    log(`生效根：${workDoc === document ? '主页面' : workDoc.host ? 'shadow 内' : 'iframe 内'}`);
     if (!rows.length) {
-      log('若 canvas 大于 0，说明表格是画布渲染，DOM 定位方式不适用。');
-      log('若 iframe 都不可访问，说明表格在跨域框架内，脚本进不去。');
+      log(hosts.length ? '有开放 shadow 但内部无行结构：表格可能在闭合 shadow 或画布内。' : '无开放 shadow：表格很可能在闭合 shadow 或画布内，DOM 方式不可行。');
     }
 
     const report = { version: VERSION, url: location.href, rows: rows.length, frames: frames.length };
