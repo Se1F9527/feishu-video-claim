@@ -1,0 +1,675 @@
+#!/usr/bin/env python3
+"""飞书多维表格视频任务认领工具。
+
+四个动作：
+    probe     字段与授权体检（只读）
+    stats     只读统计：所有未标注行的视频时长分布
+    claim     按配置筛选并回写姓名（默认只预演，加 --yes 才真正写入）
+    rollback  按日志撤回自己写过的内容
+
+安全约束：
+    - 只处理「标注者为空」的行；
+    - 写入前复核、写入后回读，任一不通过就跳过；
+    - 时长未知的记录不参与筛选，只进日志。
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import shutil
+import statistics
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from lib import config, duration, lark  # noqa: E402
+
+FIELD_TYPES = {
+    1: "多行文本",
+    2: "数字",
+    3: "单选",
+    4: "多选",
+    5: "日期",
+    7: "复选框",
+    11: "人员",
+    13: "电话",
+    15: "超链接",
+    17: "附件",
+    18: "单向关联",
+    19: "查找引用",
+    20: "公式",
+    21: "双向关联",
+    22: "地理位置",
+    23: "群组",
+    1001: "创建时间",
+    1002: "最后更新时间",
+    1003: "创建人",
+    1004: "修改人",
+    1005: "自动编号",
+}
+
+
+def say(message: str = "") -> None:
+    print(message, flush=True)
+
+
+def today() -> str:
+    return datetime.now().strftime("%Y%m%d")
+
+
+def now_iso() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def setup_console() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
+
+
+def field_type_name(field: dict) -> str:
+    raw = field.get("type")
+    if isinstance(raw, str) and not raw.isdigit():
+        return raw
+    try:
+        return FIELD_TYPES.get(int(raw), f"类型{raw}")
+    except (TypeError, ValueError):
+        return str(raw)
+
+
+def log_event(entry: dict) -> Path:
+    path = config.ensure_dirs()["logs"] / f"claim_{today()}.log"
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    return path
+
+
+# --------------------------------------------------------------------------- probe
+
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    config.ensure_dirs()
+
+    say("== 体检 ==")
+    say(f"配置文件：{config.config_path()}")
+    say(f"数据目录：{config.APP_DIR / 'data'}")
+
+    exe = shutil.which("lark-cli")
+    if not exe:
+        say("lark-cli：未找到。请先安装并启用飞书/Lark 插件。")
+        return 2
+    say(f"lark-cli：{exe}")
+
+    status = lark.auth_status()
+    ok = isinstance(status, dict) and status.get("ok") is not False
+    say(f"授权状态：{'正常' if ok else '未完成或异常'}")
+    if not ok:
+        error = (status or {}).get("error") or {}
+        message = error.get("message") or json.dumps(status, ensure_ascii=False)[:300]
+        say(f"  原因：{message}")
+        say("  处理：运行 lark-cli config init，按提示扫码授权后重试。")
+
+    missing = config.missing_required(cfg)
+    if missing:
+        say(f"配置缺失：{', '.join(missing)}")
+        return 1
+    say(f"目标表格：base_token={cfg['base_token']} table_id={cfg['table_id']}")
+
+    try:
+        fields = lark.list_fields(cfg["base_token"], cfg["table_id"])
+    except lark.LarkError as exc:
+        say(f"读取字段失败：{exc}")
+        return 1
+
+    say("")
+    say(f"字段清单（共 {len(fields)} 个）：")
+    for item in fields:
+        name = item.get("field_name") or item.get("name") or ""
+        field_id = item.get("field_id") or item.get("id") or ""
+        marker = ""
+        if name == cfg["field_video"]:
+            marker = "  <- 视频列"
+        elif name == cfg["field_annotator"]:
+            marker = "  <- 标注者列"
+        elif cfg.get("field_id") and name == cfg["field_id"]:
+            marker = "  <- 任务标识列"
+        say(f"  - {name}｜{field_type_name(item)}｜{field_id}{marker}")
+
+    names = {item.get("field_name") or item.get("name") for item in fields}
+    problems = []
+    if cfg["field_video"] not in names:
+        problems.append(f"没有找到视频字段「{cfg['field_video']}」")
+    if cfg["field_annotator"] not in names:
+        problems.append(f"没有找到标注者字段「{cfg['field_annotator']}」")
+    if cfg.get("field_id") and cfg["field_id"] not in names:
+        problems.append(f"没有找到任务标识字段「{cfg['field_id']}」（可留空）")
+
+    say("")
+    try:
+        sample = lark.list_records(
+            cfg["base_token"],
+            cfg["table_id"],
+            [cfg["field_video"], cfg["field_annotator"]],
+            limit=3,
+        )
+    except lark.LarkError as exc:
+        say(f"读取样本记录失败：{exc}")
+        return 1
+
+    if sample:
+        first = sample[0]
+        files = lark.attachments(first["fields"].get(cfg["field_video"]))
+        annotator = lark.cell_text(first["fields"].get(cfg["field_annotator"]))
+        say(f"样本记录：{first['record_id']}")
+        say(f"  附件数：{len(files)}　标注者：{annotator or '（空）'}")
+        if files:
+            say(f"  首个附件：{files[0]['name']}｜{files[0]['file_token']}")
+    else:
+        say("样本记录：读取到 0 条，请确认表格是否有数据。")
+
+    if problems:
+        say("")
+        say("结论：配置需要修正")
+        for problem in problems:
+            say(f"  - {problem}")
+        return 1
+
+    say("")
+    say("结论：体检通过，可以继续跑 stats。")
+    return 0
+
+
+# --------------------------------------------------------------------------- collect
+
+
+def collect_targets(cfg: dict, refresh: bool = False) -> list[dict]:
+    """拉取所有标注者为空的记录，并测量附件时长。"""
+    base_token, table_id = cfg["base_token"], cfg["table_id"]
+    wanted = [cfg["field_video"], cfg["field_annotator"]]
+    if cfg.get("field_id"):
+        wanted.append(cfg["field_id"])
+
+    records = lark.list_records(base_token, table_id, wanted)
+    cache = config.load_cache()
+    dirs = config.ensure_dirs()
+    targets: list[dict] = []
+
+    for record in records:
+        fields = record["fields"]
+        annotator = lark.cell_text(fields.get(cfg["field_annotator"]))
+        if annotator:
+            continue  # 已被认领，直接不碰
+
+        label = lark.cell_text(fields.get(cfg["field_id"])) if cfg.get("field_id") else ""
+        item = {
+            "record_id": record["record_id"],
+            "label": label or record["record_id"],
+            "annotator": annotator,
+            "attachment": "",
+            "file_token": "",
+            "duration": None,
+            "error": "",
+            "extra_files": 0,
+        }
+
+        files = lark.attachments(fields.get(cfg["field_video"]))
+        if not files:
+            item["error"] = "无附件"
+            targets.append(item)
+            continue
+
+        item["attachment"] = files[0]["name"]
+        item["file_token"] = files[0]["file_token"]
+        item["extra_files"] = max(0, len(files) - 1)
+
+        key = f"{record['record_id']}:{item['file_token']}"
+        cached = cache.get(key)
+        if cached and not refresh:
+            item["duration"] = cached.get("duration")
+            item["error"] = cached.get("error", "")
+            targets.append(item)
+            continue
+
+        path = lark.download_attachment(
+            base_token, table_id, record["record_id"], item["file_token"], dirs["tmp"]
+        )
+        if not path:
+            item["error"] = "下载失败"
+        else:
+            seconds = duration.probe_duration(path)
+            item["duration"] = round(seconds, 2) if seconds else None
+            if item["duration"] is None:
+                item["error"] = "时长未知"
+            if not cfg.get("keep_videos"):
+                path.unlink(missing_ok=True)
+
+        cache[key] = {
+            "duration": item["duration"],
+            "error": item["error"],
+            "name": item["attachment"],
+        }
+        targets.append(item)
+
+    config.save_cache(cache)
+    return targets
+
+
+def write_report(targets: list[dict], filename: str) -> Path:
+    path = config.ensure_dirs()["reports"] / filename
+    with path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["记录ID", "任务标识", "时长(秒)", "附件", "附件数", "读取结果"])
+        for item in targets:
+            writer.writerow(
+                [
+                    item["record_id"],
+                    item["label"],
+                    "" if item["duration"] is None else item["duration"],
+                    item["attachment"],
+                    item["extra_files"] + 1 if item["attachment"] else 0,
+                    item["error"] or "已读取",
+                ]
+            )
+    return path
+
+
+# --------------------------------------------------------------------------- stats
+
+
+def percentile(values: list[float], ratio: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * ratio / 100
+    low = int(position)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
+
+
+def print_histogram(values: list[float], max_bars: int = 24) -> None:
+    if not values:
+        say("（没有可用样本）")
+        return
+    low, high = int(min(values)), int(max(values))
+    width = 1
+    while (high - low) // width + 1 > max_bars:
+        width += 1
+
+    buckets: dict[int, int] = {}
+    for value in values:
+        index = int((value - low) // width)
+        buckets[index] = buckets.get(index, 0) + 1
+    peak = max(buckets.values())
+
+    for index in sorted(buckets):
+        start = low + index * width
+        end = start + width
+        count = buckets[index]
+        bar = "█" * max(1, round(count / peak * 28))
+        say(f"  {start:>3}–{end:>3}s  {bar} {count}")
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    if config.missing_required(cfg):
+        say(f"配置不完整，缺少：{', '.join(config.missing_required(cfg))}")
+        return 1
+
+    say("正在读取未标注记录并测量时长（只读，不写表）…")
+    targets = collect_targets(cfg, refresh=args.refresh)
+    report = write_report(targets, "duration_stats.csv")
+
+    measured = [item for item in targets if item["duration"] is not None]
+    values = [item["duration"] for item in measured]
+    failed = [item for item in targets if item["duration"] is None]
+
+    say("")
+    say("== 概览 ==")
+    say(f"未标注记录：{len(targets)} 条")
+    say(f"测出时长：{len(measured)} 条　未测出：{len(failed)} 条")
+    say(f"明细已写入：{report}")
+
+    if not values:
+        say("没有可用时长，先检查附件是否可下载。")
+        return 0
+
+    say("")
+    say("== 时长分布（秒）==")
+    print_histogram(values)
+
+    say("")
+    say("== 统计 ==")
+    say(f"最短：{min(values)}s　最长：{max(values)}s　中位数：{round(statistics.median(values), 2)}s")
+    for ratio in (10, 25, 50, 75, 90):
+        value = percentile(values, ratio)
+        if value is not None:
+            say(f"  p{ratio}：{round(value, 2)}s")
+
+    say("")
+    say("== 最短 10 条 ==")
+    for item in sorted(measured, key=lambda row: row["duration"])[:10]:
+        say(f"  {item['label']}｜{item['duration']}s｜{item['attachment']}")
+
+    low = args.min_seconds if args.min_seconds is not None else cfg["min_seconds"]
+    high = args.max_seconds if args.max_seconds is not None else cfg["max_seconds"]
+    hits = [item for item in measured if low <= item["duration"] <= high]
+    say("")
+    say("== 阈值试算 ==")
+    say(f"区间 {low}–{high}s：命中 {len(hits)} 条（共 {len(measured)} 条可测）")
+    short_n = cfg.get("top_n", 10)
+    say(f"最短优先取 {short_n} 条：需要时长 ≥ {low}s，共 {len(measured)} 条候选")
+    say("（以上均为只读结果，未写入任何单元格）")
+    return 0
+
+
+# --------------------------------------------------------------------------- claim
+
+
+def select_targets(
+    targets: list[dict], mode: str, low: float, high: float, top_n: int, cap: int
+) -> list[dict]:
+    measured = [item for item in targets if item["duration"] is not None]
+    if mode == "shortest":
+        ordered = sorted(
+            [item for item in measured if item["duration"] >= low],
+            key=lambda row: row["duration"],
+        )
+        chosen = ordered[:top_n]
+    else:
+        chosen = sorted(
+            [item for item in measured if low <= item["duration"] <= high],
+            key=lambda row: row["duration"],
+        )
+    return chosen[:cap]
+
+
+def print_plan(chosen: list[dict], cfg: dict) -> None:
+    say("")
+    say("== 待写入清单 ==")
+    for item in chosen:
+        say(f"  {item['label']}｜{item['duration']}s｜{item['attachment']}")
+    say(f"共 {len(chosen)} 条，姓名「{cfg['claim_name']}」")
+
+
+def cmd_claim(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    if config.missing_required(cfg):
+        say(f"配置不完整，缺少：{', '.join(config.missing_required(cfg))}")
+        return 1
+
+    mode = args.mode or cfg["mode"]
+    low = args.min_seconds if args.min_seconds is not None else cfg["min_seconds"]
+    high = args.max_seconds if args.max_seconds is not None else cfg["max_seconds"]
+    top_n = args.top_n if args.top_n is not None else cfg["top_n"]
+    cap = args.limit if args.limit is not None else cfg["max_claims_per_run"]
+
+    while True:
+        say("正在读取未标注记录并测量时长…")
+        targets = collect_targets(cfg, refresh=args.refresh)
+        chosen = select_targets(targets, mode, low, high, top_n, cap)
+        write_report(targets, "duration_stats.csv")
+
+        if not chosen:
+            say("没有符合条件的记录。可用 stats 先看时长分布，再调整阈值或模式。")
+            return 0
+
+        print_plan(chosen, cfg)
+
+        if not args.yes:
+            write_report(chosen, "candidates.csv")
+            say("")
+            say("预演结束：没有写入任何单元格。确认无误后加 --yes 执行。")
+            return 0
+
+        result = apply_claims(cfg, chosen)
+        say("")
+        say(f"成功 {result['ok']} 条，跳过 {len(result['skipped'])} 条，失败 {len(result['failed'])} 条")
+        for row in result["skipped"]:
+            say(f"  跳过 {row['label']}：{row['reason']}")
+        for row in result["failed"]:
+            say(f"  失败 {row['label']}：{row['reason']}")
+        say(f"日志：{result['log']}")
+
+        if not args.watch:
+            return 0
+        say("")
+        say(f"{args.watch} 秒后继续下一轮（Ctrl+C 停止）…")
+        time.sleep(args.watch)
+
+
+def apply_claims(cfg: dict, chosen: list[dict]) -> dict:
+    base_token, table_id = cfg["base_token"], cfg["table_id"]
+    field = cfg["field_annotator"]
+    name = cfg["claim_name"]
+
+    current = lark.get_records(base_token, table_id, [row["record_id"] for row in chosen], [field])
+
+    updates: dict[str, dict] = {}
+    skipped: list[dict] = []
+    for row in chosen:
+        cells = current.get(row["record_id"])
+        if cells is None:
+            skipped.append({**row, "reason": "回读不到该记录"})
+            log_event(
+                {
+                    "ts": now_iso(),
+                    "action": "skip",
+                    "record_id": row["record_id"],
+                    "label": row["label"],
+                    "duration": row["duration"],
+                    "reason": "回读不到该记录",
+                }
+            )
+            continue
+        existing = lark.cell_text(cells.get(field))
+        if existing:
+            skipped.append({**row, "reason": f"已被占用：{existing}"})
+            log_event(
+                {
+                    "ts": now_iso(),
+                    "action": "skip",
+                    "record_id": row["record_id"],
+                    "label": row["label"],
+                    "duration": row["duration"],
+                    "reason": f"已被占用：{existing}",
+                }
+            )
+            continue
+        updates[row["record_id"]] = {field: name}
+
+    failed: list[dict] = []
+    if updates:
+        try:
+            lark.update_records(base_token, table_id, updates)
+        except lark.LarkError as exc:
+            say(f"批量写入失败：{exc}")
+            return {
+                "ok": 0,
+                "skipped": skipped,
+                "failed": [{**row, "reason": "批量写入失败"} for row in chosen if row["record_id"] in updates],
+                "log": config.ensure_dirs()["logs"] / f"claim_{today()}.log",
+            }
+
+    verified = lark.get_records(base_token, table_id, list(updates), [field])
+    ok_count = 0
+    by_id = {row["record_id"]: row for row in chosen}
+    for record_id in updates:
+        row = by_id[record_id]
+        actual = lark.cell_text((verified.get(record_id) or {}).get(field))
+        if actual == name:
+            ok_count += 1
+            log_event(
+                {
+                    "ts": now_iso(),
+                    "action": "claim",
+                    "record_id": record_id,
+                    "label": row["label"],
+                    "duration": row["duration"],
+                    "name": name,
+                    "old_value": "",
+                    "verified": True,
+                }
+            )
+        else:
+            failed.append({**row, "reason": f"回读不一致：{actual or '（空）'}"})
+            log_event(
+                {
+                    "ts": now_iso(),
+                    "action": "fail",
+                    "record_id": record_id,
+                    "label": row["label"],
+                    "duration": row["duration"],
+                    "name": name,
+                    "reason": f"回读不一致：{actual or '（空）'}",
+                }
+            )
+
+    return {
+        "ok": ok_count,
+        "skipped": skipped,
+        "failed": failed,
+        "log": config.ensure_dirs()["logs"] / f"claim_{today()}.log",
+    }
+
+
+# --------------------------------------------------------------------------- rollback
+
+
+def latest_log() -> Path | None:
+    logs = sorted(config.ensure_dirs()["logs"].glob("claim_*.log"))
+    return logs[-1] if logs else None
+
+
+def cmd_rollback(args: argparse.Namespace) -> int:
+    cfg = config.load()
+    if config.missing_required(cfg):
+        say(f"配置不完整，缺少：{', '.join(config.missing_required(cfg))}")
+        return 1
+
+    path = Path(args.log) if args.log else latest_log()
+    if not path or not path.exists():
+        say("找不到日志文件，可用 --log 指定。")
+        return 1
+
+    entries = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if entry.get("action") == "claim":
+            entries.append(entry)
+
+    if not entries:
+        say(f"{path} 里没有认领记录，无需撤回。")
+        return 0
+
+    field = cfg["field_annotator"]
+    name = cfg["claim_name"]
+    say(f"日志：{path}")
+    say(f"认领记录：{len(entries)} 条，姓名「{name}」")
+
+    current = lark.get_records(
+        cfg["base_token"], cfg["table_id"], [e["record_id"] for e in entries], [field]
+    )
+
+    updates: dict[str, dict] = {}
+    keep: list[dict] = []
+    for entry in entries:
+        actual = lark.cell_text((current.get(entry["record_id"]) or {}).get(field))
+        if actual == name:
+            updates[entry["record_id"]] = {field: None}
+        else:
+            keep.append({**entry, "actual": actual or "（空）"})
+
+    for row in keep:
+        say(f"  保留 {row.get('label') or row['record_id']}：当前值「{row['actual']}」不是你的名字")
+
+    if not updates:
+        say("没有可撤回的记录。")
+        return 0
+
+    say(f"可撤回：{len(updates)} 条")
+    if not args.yes:
+        say("预演结束：加 --yes 执行撤回。")
+        return 0
+
+    lark.update_records(cfg["base_token"], cfg["table_id"], updates)
+    for record_id in updates:
+        log_event(
+            {
+                "ts": now_iso(),
+                "action": "rollback",
+                "record_id": record_id,
+                "name": name,
+            }
+        )
+    say(f"已撤回 {len(updates)} 条。")
+    return 0
+
+
+# --------------------------------------------------------------------------- cli
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="feishu-video-claim",
+        description="飞书多维表格视频任务认领：量时长、挑短视频、回写姓名。",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    probe = sub.add_parser("probe", help="字段与授权体检（只读）")
+    probe.set_defaults(func=cmd_probe)
+
+    stats = sub.add_parser("stats", help="只读统计时长分布")
+    stats.add_argument("--min", dest="min_seconds", type=float, help="试算用的最小时长（秒）")
+    stats.add_argument("--max", dest="max_seconds", type=float, help="试算用的最大时长（秒）")
+    stats.add_argument("--refresh", action="store_true", help="忽略缓存，重新下载测量")
+    stats.set_defaults(func=cmd_stats)
+
+    claim = sub.add_parser("claim", help="筛选并回写姓名（默认只预演）")
+    claim.add_argument("--mode", choices=["range", "shortest"], help="筛选模式")
+    claim.add_argument("--min", dest="min_seconds", type=float, help="最小时长（shortest 模式下作为地板）")
+    claim.add_argument("--max", dest="max_seconds", type=float, help="最大时长（range 模式生效）")
+    claim.add_argument("--top-n", dest="top_n", type=int, help="shortest 模式取几条")
+    claim.add_argument("--limit", type=int, help="本轮最多写几条")
+    claim.add_argument("--yes", action="store_true", help="真正写入（不加则只预演）")
+    claim.add_argument("--refresh", action="store_true", help="忽略缓存，重新下载测量")
+    claim.add_argument("--watch", type=int, help="每 N 秒重复一轮")
+    claim.set_defaults(func=cmd_claim)
+
+    rollback = sub.add_parser("rollback", help="按日志撤回自己写过的内容")
+    rollback.add_argument("--log", help="日志路径，默认取最新一份")
+    rollback.add_argument("--yes", action="store_true", help="真正撤回（不加则只预演）")
+    rollback.set_defaults(func=cmd_rollback)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    setup_console()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except lark.LarkError as exc:
+        say(f"调用飞书接口失败：{exc}")
+        return 1
+    except KeyboardInterrupt:
+        say("已中断。")
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

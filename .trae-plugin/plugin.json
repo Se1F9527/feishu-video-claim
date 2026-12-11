@@ -1,0 +1,41 @@
+{
+  "name": "feishu-video-claim",
+  "version": "0.1.0",
+  "description": "飞书多维表格视频标注任务助手：测量附件视频时长，按区间或最短优先筛选，并把姓名回写到标注者列。",
+  "author": {
+    "name": "Se1F9527",
+    "url": "https://github.com/Se1F9527"
+  },
+  "keywords": [
+    "feishu",
+    "lark",
+    "bitable",
+    "video",
+    "annotation",
+    "automation"
+  ],
+  "i18n": {
+    "display_name": {
+      "zh-cn": "飞书视频任务认领",
+      "en": "Feishu Video Claim"
+    },
+    "description": {
+      "zh-cn": "测量飞书多维表格附件视频的时长，筛出短视频任务并把姓名回写到标注者列。",
+      "en": "Measure attachment video durations in Feishu Bitable, shortlist short clips, and write your name into the annotator cell."
+    }
+  },
+  "interface": {
+    "displayName": "飞书视频任务认领",
+    "shortDescription": "量时长、挑短视频任务、回写姓名",
+    "longDescription": "面向共享多维表格里的视频标注任务：只读取标注者为空的行，下载附件测量时长，按秒数区间或最短优先挑选，写入前复核、写入后回读，并留下可撤回的日志。",
+    "developerName": "Se1F9527",
+    "category": "Productivity",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "brandColor": "#3370FF",
+    "logo": "./assets/icon.svg"
+  },
+  "skills": "./skills/"
+}
