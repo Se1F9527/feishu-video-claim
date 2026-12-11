@@ -41,7 +41,7 @@
 **方式二：作为单个 skill（最省事）**
 
 ```bash
-git clone https://github.com/Se1F9527/-.git feishu-video-claim
+git clone https://github.com/Se1F9527/feishu-video-claim.git
 cp -r feishu-video-claim/skills/feishu-video-claim ~/.trae-cn/skills/
 ```
 
