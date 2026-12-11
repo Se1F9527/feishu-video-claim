@@ -664,7 +664,26 @@ def apply_claims(cfg: dict, chosen: list[dict], open_id: str) -> dict:
                 "log": config.ensure_dirs()["logs"] / f"claim_{today()}.log",
             }
 
-    verified = lark.get_records(base_token, table_id, list(updates), [field])
+    # 多维表格的更新是异步生效的，立即回读会拿到旧值，这里轮询确认
+    verified: dict[str, dict] = {}
+    pending = list(updates)
+    for attempt in range(6):
+        if not pending:
+            break
+        if attempt:
+            time.sleep(2.5)
+        page = lark.get_records(base_token, table_id, pending, [field])
+        for record_id in list(pending):
+            raw = (page.get(record_id) or {}).get(field)
+            ids = {
+                str(item.get("id"))
+                for item in (raw if isinstance(raw, list) else [])
+                if isinstance(item, dict) and item.get("id")
+            }
+            if open_id in ids or (ids and open_id not in ids):
+                verified[record_id] = page[record_id]
+                pending.remove(record_id)
+
     ok_count = 0
     by_id = {row["record_id"]: row for row in chosen}
     for record_id in updates:
@@ -691,7 +710,8 @@ def apply_claims(cfg: dict, chosen: list[dict], open_id: str) -> dict:
             )
         else:
             actual = lark.cell_text(raw) or "（空）"
-            failed.append({**row, "reason": f"回读不一致：{actual}"})
+            reason = f"回读不一致：{actual}" if actual != "（空）" else "写入后仍未生效（回读为空）"
+            failed.append({**row, "reason": reason})
             log_event(
                 {
                     "ts": now_iso(),
@@ -700,7 +720,7 @@ def apply_claims(cfg: dict, chosen: list[dict], open_id: str) -> dict:
                     "label": row["label"],
                     "duration": row["duration"],
                     "name": name,
-                    "reason": f"回读不一致：{actual}",
+                    "reason": reason,
                 }
             )
 
