@@ -1,11 +1,13 @@
 // ==UserScript==
 // @name         飞书多维表格 · 视频任务认领助手
 // @namespace    https://github.com/Se1F9527/feishu-video-claim
-// @version      0.2.0
+// @version      0.2.1
 // @description  在飞书多维表格里逐行打开附件视频读取时长，挑出短视频并把姓名回填到标注者列。纯前端模拟人工操作，不调用开放平台接口，不需要企业授权。
 // @author       Se1F9527
 // @match        https://*.feishu.cn/base/*
+// @match        https://*.feishu.cn/wiki/*
 // @match        https://*.larksuite.com/base/*
+// @match        https://*.larksuite.com/wiki/*
 // @grant        none
 // @run-at       document-idle
 // ==/UserScript==
@@ -41,11 +43,13 @@
     dryRun: true,
     delayMin: 700,
     delayMax: 1400,
+    maxRows: 400,
   };
 
   let cfg = loadConfig();
   let running = false;
   let paused = false;
+  let hitRowCap = false;
 
   // ------------------------------------------------------------------ 基础工具
 
@@ -138,6 +142,7 @@
 
   async function collectRows(onProgress) {
     const seen = new Map();
+    hitRowCap = false;
     const scroller = findScroller();
     if (scroller) scroller.scrollTop = 0;
     await sleep(400);
@@ -156,11 +161,14 @@
           hasMedia: hasMedia(cells[cfg.colAttachment - 1]),
         });
         added++;
-        if (seen.size >= 3000) break;
+        if (seen.size >= cfg.maxRows) {
+          hitRowCap = true;
+          break;
+        }
       }
 
       onProgress && onProgress(`已收集 ${seen.size} 行（第 ${screen + 1} 屏，本屏新增 ${added}）`);
-      if (!scroller) break;
+      if (hitRowCap || !scroller) break;
       stagnant = added ? 0 : stagnant + 1;
       if (stagnant >= 3) break;
 
@@ -327,6 +335,14 @@
 
   async function measureAll(onProgress) {
     const rows = await collectRows(onProgress);
+    if (hitRowCap) {
+      log(`⚠ 已收集到上限 ${cfg.maxRows} 行仍未到底，说明当前视图行数很多`);
+      log('为免把整张表都量一遍（十几分钟起步），已停止。');
+      log('请先在表格顶部筛选出要处理的范围（例如「标注者 为空」），保存为个人视图后再扫描。');
+      setStatus('请先筛选视图');
+      return null;
+    }
+
     const empties = rows.filter((row) => !row.annotator && row.hasMedia);
     log(`共 ${rows.length} 行，标注者为空且有附件 ${empties.length} 行`);
 
@@ -379,6 +395,10 @@
     paused = false;
     try {
       const measured = await measureAll((msg) => setStatus(msg));
+      if (!measured) {
+        log('扫描中止：未写入任何单元格');
+        return;
+      }
       const candidates = pickCandidates(measured);
       log('');
       log(`== 候选 ${candidates.length} 条（模式：${cfg.mode}）==`);
