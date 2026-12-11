@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "feishu-video-claim" / "scripts"
+SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "feishu-video-pick" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 from lib import config, duration, lark, media  # noqa: E402

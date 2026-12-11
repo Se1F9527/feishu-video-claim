@@ -764,8 +764,9 @@ def cmd_rollback(args: argparse.Namespace) -> int:
 
     field = cfg["field_annotator"]
     name = cfg["claim_name"]
+    open_id = cfg.get("open_id") or lark.current_user().get("open_id", "")
     say(f"日志：{path}")
-    say(f"认领记录：{len(entries)} 条，姓名「{name}」")
+    say(f"认领记录：{len(entries)} 条，姓名「{name}」　open_id {open_id or '（未取到）'}")
 
     current = lark.get_records(
         cfg["base_token"], cfg["table_id"], [e["record_id"] for e in entries], [field]
@@ -774,14 +775,25 @@ def cmd_rollback(args: argparse.Namespace) -> int:
     updates: dict[str, dict] = {}
     keep: list[dict] = []
     for entry in entries:
-        actual = lark.cell_text((current.get(entry["record_id"]) or {}).get(field))
-        if actual == name:
+        raw = (current.get(entry["record_id"]) or {}).get(field)
+        ids = {
+            str(item.get("id"))
+            for item in (raw if isinstance(raw, list) else [])
+            if isinstance(item, dict) and item.get("id")
+        }
+        mine = bool(open_id) and open_id in ids
+        if mine:
             updates[entry["record_id"]] = {field: None}
         else:
-            keep.append({**entry, "actual": actual or "（空）"})
+            actual = lark.cell_text(raw) or "（空）"
+            keep.append({**entry, "actual": actual})
 
     for row in keep:
-        say(f"  保留 {row.get('label') or row['record_id']}：当前值「{row['actual']}」不是你的名字")
+        actual = row.get("actual") or "（空）"
+        if actual == "（空）":
+            say(f"  跳过 {row.get('label') or row['record_id']}：当前为空，无需撤回")
+        else:
+            say(f"  保留 {row.get('label') or row['record_id']}：当前值「{actual}」不是你的账号")
 
     if not updates:
         say("没有可撤回的记录。")
@@ -927,8 +939,8 @@ def cmd_durations(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="feishu-video-claim",
-        description="飞书多维表格视频任务认领：量时长、挑短视频、回写姓名。",
+        prog="feishu-video-pick",
+        description="飞书视频附件挑选：量时长、挑短视频、写入标注员。",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

@@ -1,4 +1,4 @@
-# feishu-video-claim
+# 飞书视频附件挑选（feishu-video-pick）
 
 飞书多维表格「视频标注任务」小助手：**量时长 → 挑短视频 → 回写姓名**。
 
@@ -58,7 +58,7 @@ python $SKILL durations --limit 10   # 只测体积最小的 10 条
 - 可选：`ffprobe`（装了能解析非 mp4/mov 格式，不装则这类附件记为「时长未知」）
 
 技能本身不依赖任何特定客户端：`.trae-plugin/plugin.json` 只是清单包装，真正的能力都在
-`skills/feishu-video-claim/`（`SKILL.md` + `scripts/`）里，与宿主无关。
+`skills/feishu-video-pick/`（`SKILL.md` + `scripts/`）里，与宿主无关。
 
 ## 安装
 
@@ -66,15 +66,15 @@ python $SKILL durations --limit 10   # 只测体积最小的 10 条
 
 | 形态 | 适合 | 需要的文件 |
 |---|---|---|
-| 技能包（最通用） | 任何支持 `SKILL.md` 的 AI 客户端 | `skills/feishu-video-claim/` |
+| 技能包（最通用） | 任何支持 `SKILL.md` 的 AI 客户端 | `skills/feishu-video-pick/` |
 | 插件 | 支持插件清单的客户端（如 Trae） | 整个仓库 |
-| 纯命令行 | 不需要 AI 参与 | `skills/feishu-video-claim/scripts/` |
+| 纯命令行 | 不需要 AI 参与 | `skills/feishu-video-pick/scripts/` |
 
 ### 方式一：作为技能包（最通用，推荐）
 
-技能的核心是 `skills/feishu-video-claim/SKILL.md`，遵循通用的 Agent Skills 格式（YAML frontmatter
+技能的核心是 `skills/feishu-video-pick/SKILL.md`，遵循通用的 Agent Skills 格式（YAML frontmatter
 里的 `name` 与 `description`，正文写触发条件、意图映射与执行规程）。把整个
-`skills/feishu-video-claim/` 文件夹复制到你所用客户端的技能目录即可：
+`skills/feishu-video-pick/` 文件夹复制到你所用客户端的技能目录即可：
 
 | 客户端 | 技能目录 |
 |---|---|
@@ -84,7 +84,7 @@ python $SKILL durations --limit 10   # 只测体积最小的 10 条
 
 ```bash
 git clone https://github.com/Se1F9527/feishu-video-claim.git
-cp -r feishu-video-claim/skills/feishu-video-claim ~/.trae-cn/skills/   # 换成你的技能目录
+cp -r feishu-video-claim/skills/feishu-video-pick ~/.trae-cn/skills/   # 换成你的技能目录
 ```
 
 skill 目录自带脚本，复制过去就能用，不需要额外安装或构建。
@@ -95,7 +95,7 @@ skill 目录自带脚本，复制过去就能用，不需要额外安装或构�
 支持该清单格式的客户端，把整个仓库按它约定的插件目录结构放进去即可，例如 Trae：
 
 ```
-~/.trae-cn/plugins/<registry>/feishu-video-claim/0.1.0/
+~/.trae-cn/plugins/<registry>/feishu-video-pick/0.5.0/
 ```
 
 重启客户端后，插件通过清单注册内置技能，不必再单独复制 skill 文件夹。
@@ -110,7 +110,7 @@ skill 目录自带脚本，复制过去就能用，不需要额外安装或构�
 ```bash
 git clone https://github.com/Se1F9527/feishu-video-claim.git
 cd feishu-video-claim
-python skills/feishu-video-claim/scripts/main.py probe
+python skills/feishu-video-pick/scripts/main.py probe
 ```
 
 ## 配置
@@ -118,7 +118,7 @@ python skills/feishu-video-claim/scripts/main.py probe
 用 `init` 生成配置，不用手改 JSON：粘贴表格地址、给出姓名即可。
 
 ```bash
-SKILL=skills/feishu-video-claim/scripts/main.py
+SKILL=skills/feishu-video-pick/scripts/main.py
 python $SKILL init --url "https://xxx.feishu.cn/base/bascnxxxx?table=tblxxxx" --name "你的名字"
 ```
 
@@ -170,10 +170,12 @@ python $SKILL init --mode range --min 6 --max 10      # 改成 6–10 秒
 > 你：写。
 > AI：3 条已写入并回读校验通过，日志在 `~/.feishu-video-claim/data/logs/claim_20261211.log`。
 
+> 技能装好后叫「飞书视频附件挑选」，目录名是 `feishu-video-pick`。
+
 也可以直接跑命令（在仓库根目录执行）：
 
 ```bash
-SKILL=skills/feishu-video-claim/scripts/main.py
+SKILL=skills/feishu-video-pick/scripts/main.py
 python $SKILL probe
 python $SKILL stats
 python $SKILL stats --min 8 --max 12          # 试算命中数，不写表
@@ -186,7 +188,7 @@ python $SKILL rollback --yes
 ```
 
 Windows PowerShell 下把 `$SKILL` 换成完整路径并加引号，例如
-`python "skills\feishu-video-claim\scripts\main.py" stats`。
+`python "skills\feishu-video-pick\scripts\main.py" stats`。
 
 ## 安全设计
 
@@ -206,7 +208,7 @@ Windows PowerShell 下把 `$SKILL` 换成完整路径并加引号，例如
 
 ```
 .trae-plugin/plugin.json          插件清单（客户端相关，方式二才需要）
-skills/feishu-video-claim/        技能本体（与客户端无关，方式一/三只需要这一层）
+skills/feishu-video-pick/        技能本体（与客户端无关，方式一/三只需要这一层）
   SKILL.md                        触发词、意图映射、执行规程
   scripts/main.py                 六个动作的入口
   scripts/lib/config.py           配置与数据目录
@@ -219,7 +221,7 @@ config.example.json               配置模板
 docs/方案书.md                     设计与验收标准
 ```
 
-只有 `skills/feishu-video-claim/` 是运行必需；`.trae-plugin/`、`assets/`、`docs/` 都服务于插件打包与文档。
+只有 `skills/feishu-video-pick/` 是运行必需；`.trae-plugin/`、`assets/`、`docs/` 都服务于插件打包与文档。
 
 ## 油猴脚本
 
