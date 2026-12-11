@@ -120,6 +120,29 @@ def resolve_open_id(cfg: dict) -> str:
     return fetched
 
 
+def media_host(cfg: dict) -> str:
+    """媒体接口域名：配置 > 环境变量 > 飞书默认。国际版 Lark 用 open.larksuite.com。"""
+    raw = str(cfg.get("media_host") or "").strip()
+    raw = raw or (os.environ.get("FEISHU_VIDEO_PICK_HOST") or "").strip()
+    return raw.rstrip("/") or media.DEFAULT_HOST
+
+
+def effective_max_seconds(cfg: dict, value: float | None) -> float | None:
+    """时长上限：命令行优先，没给就用配置；<=0 表示不限。"""
+    raw = cfg.get("max_seconds") if value is None else value
+    try:
+        number = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def positive_problem(label: str, value: int | None) -> str | None:
+    if value is not None and value <= 0:
+        return f"{label} 必须大于 0，你给的是 {value}"
+    return None
+
+
 # --------------------------------------------------------------------------- init
 
 
@@ -162,10 +185,16 @@ def cmd_init(args: argparse.Namespace) -> int:
         cfg["field_annotator"] = args.annotator
     if args.id_field:
         cfg["field_id"] = args.id_field
+    if args.time:
+        cfg["field_time"] = args.time
+    if args.status:
+        cfg["field_status"] = args.status
     if args.max_seconds is not None:
         cfg["max_seconds"] = args.max_seconds
     if args.limit is not None:
         cfg["max_claims_per_run"] = args.limit
+    if args.host is not None:
+        cfg["media_host"] = args.host.strip()
 
     say("")
     say(f"base_token：{base_token}")
@@ -179,6 +208,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         say(f"暂时读不到字段清单（{lark.brief_error(exc)}），跳过列名校验，授权后请跑 probe 复核。")
 
     problems = []
+    warnings = []
     if fields:
         names = {item.get("field_name") or item.get("name") for item in fields}
         say("")
@@ -189,18 +219,32 @@ def cmd_init(args: argparse.Namespace) -> int:
         for key, label in (
             ("field_video", "视频列"),
             ("field_annotator", "标注者列"),
-            ("field_id", "任务标识列"),
+            ("field_time", "标注时间列"),
+            ("field_status", "标注状态列"),
         ):
             if cfg.get(key) and cfg[key] not in names:
                 problems.append(f"{label}「{cfg[key]}」不在字段清单里")
+        # 任务标识列只用于显示，缺了不影响功能，降级为提醒
+        if cfg.get("field_id") and cfg["field_id"] not in names:
+            warnings.append(
+                f"任务标识列「{cfg['field_id']}」不在字段清单里，将改用记录 ID 当标签（可用 --id <列名> 指定）"
+            )
 
     if problems:
         say("")
         say("配置未保存，请用下面的参数改正后重试：")
         for problem in problems:
             say(f"  - {problem}")
-        say("  参数：--video <视频列名> --annotator <标注者列名> --id <任务标识列名>")
+        say(
+            "  参数：--video <视频列名> --annotator <标注者列名> --time <标注时间列名> "
+            "--status <标注状态列名> --id <任务标识列名>"
+        )
         return 1
+
+    if warnings:
+        say("")
+        for warning in warnings:
+            say(f"提醒：{warning}")
 
     if not cfg["claim_name"]:
         say("未提供姓名。首次配置需要姓名，例如：")
@@ -273,12 +317,17 @@ def cmd_probe(args: argparse.Namespace) -> int:
 
     names = {item.get("field_name") or item.get("name") for item in fields}
     problems = []
+    warnings = []
     if cfg["field_video"] not in names:
         problems.append(f"没有找到视频字段「{cfg['field_video']}」")
     if cfg["field_annotator"] not in names:
         problems.append(f"没有找到标注者字段「{cfg['field_annotator']}」")
+    if cfg.get("field_time") and cfg["field_time"] not in names:
+        problems.append(f"没有找到标注时间字段「{cfg['field_time']}」")
+    if cfg.get("field_status") and cfg["field_status"] not in names:
+        problems.append(f"没有找到标注状态字段「{cfg['field_status']}」")
     if cfg.get("field_id") and cfg["field_id"] not in names:
-        problems.append(f"没有找到任务标识字段「{cfg['field_id']}」（可留空）")
+        warnings.append(f"任务标识字段「{cfg['field_id']}」不存在，将用记录 ID 当标签")
 
     say("")
     try:
@@ -321,6 +370,10 @@ def cmd_probe(args: argparse.Namespace) -> int:
     say(f"当前用户 open_id：{open_id or '（取不到，claim 需要它来写入人员字段）'}")
     cache = config.load_cache()
     say(f"时长缓存：{len(cache)} 条")
+    say(f"媒体接口域名：{media_host(cfg)}")
+
+    for warning in warnings:
+        say(f"提醒：{warning}")
 
     if problems:
         say("")
@@ -354,11 +407,18 @@ def cmd_claim(args: argparse.Namespace) -> int:
         return 1
 
     count = args.count if args.count is not None else cfg["max_claims_per_run"]
-    condition_text = "标注员为空" if args.any_state else "标注员/标注时间/标注状态都为空"
-    problem = row_range_problem(args.row_start, args.row_end)
+    problem = (
+        row_range_problem(args.row_start, args.row_end)
+        or positive_problem("--count", count)
+        or positive_problem("--watch", args.watch)
+    )
     if problem:
         say(problem)
         return 1
+
+    max_seconds = effective_max_seconds(cfg, args.max_seconds)
+    limit_text = f"≤ {max_seconds:g}s" if max_seconds else "不限时长"
+    condition_text = "标注员为空" if args.any_state else "标注员/标注时间/标注状态都为空"
 
     while True:
         say(f"正在读取记录并测时长（只读，不下载视频）…")
@@ -370,11 +430,18 @@ def cmd_claim(args: argparse.Namespace) -> int:
             row_end=args.row_end,
         )
         ok = sorted([c for c in candidates if c["duration"] is not None], key=lambda c: c["duration"])
-        if args.max_seconds is not None:
-            ok = [c for c in ok if c["duration"] <= args.max_seconds]
-        say(f"{condition_text}：有视频 {len(candidates)} 条（无附件 {len(empty_rows)} 条），可排序 {len(ok)} 条")
+        if max_seconds is not None:
+            ok = [c for c in ok if c["duration"] <= max_seconds]
+        say(
+            f"{condition_text}：有视频 {len(candidates)} 条（无附件 {len(empty_rows)} 条），"
+            f"{limit_text}可排序 {len(ok)} 条"
+        )
 
         if not ok:
+            if args.watch:
+                say(f"本轮没有可写入的记录，{args.watch} 秒后再看（Ctrl+C 停止）…")
+                time.sleep(args.watch)
+                continue
             say("没有可写入的记录。先跑 durations 看看分布。")
             return 0
 
@@ -391,7 +458,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
             say("取不到你的 open_id，无法写入人员字段。请先跑一次 probe 或检查授权。")
             return 1
 
-        result = apply_claims(cfg, chosen, open_id)
+        result = apply_claims(cfg, chosen, open_id, any_state=args.any_state)
         say("")
         say(f"成功 {result['ok']} 条，跳过 {len(result['skipped'])} 条，失败 {len(result['failed'])} 条")
         for row in result["skipped"]:
@@ -407,11 +474,14 @@ def cmd_claim(args: argparse.Namespace) -> int:
         time.sleep(args.watch)
 
 
-def apply_claims(cfg: dict, chosen: list[dict], open_id: str) -> dict:
+def apply_claims(cfg: dict, chosen: list[dict], open_id: str, any_state: bool = False) -> dict:
     base_token, table_id = cfg["base_token"], cfg["table_id"]
     field = cfg["field_annotator"]
     name = cfg["claim_name"]
-    guard_fields = [f for f in (field, cfg.get("field_time"), cfg.get("field_status")) if f]
+    # 与筛选口径保持一致：放宽为 any_state 时，只要求标注员为空
+    guard_fields = [field]
+    if not any_state:
+        guard_fields += [f for f in (cfg.get("field_time"), cfg.get("field_status")) if f]
 
     current = lark.get_records(base_token, table_id, [row["record_id"] for row in chosen], guard_fields)
 
@@ -433,7 +503,7 @@ def apply_claims(cfg: dict, chosen: list[dict], open_id: str) -> dict:
             )
             continue
 
-        # 三个字段任一非空都视为已被处理，绝不覆盖
+        # 复核口径与筛选一致（默认三字段、any_state 只看标注员）：任一非空都视为已被处理
         occupied = [
             f"{key}={lark.cell_text(cells.get(key))}" for key in guard_fields if lark.cell_text(cells.get(key))
         ]
@@ -496,7 +566,8 @@ def apply_claims(cfg: dict, chosen: list[dict], open_id: str) -> dict:
                 for item in (raw if isinstance(raw, list) else [])
                 if isinstance(item, dict) and item.get("id")
             }
-            if open_id in ids or (ids and open_id not in ids):
+            if ids:
+                # 只要回读到具体的人，就说明写入了（是自己还是别人在下面判定）
                 verified[record_id] = page[record_id]
                 pending.remove(record_id)
 
@@ -639,8 +710,10 @@ def cmd_rollback(args: argparse.Namespace) -> int:
     return 0
 
 
-def measure_items(items: list[dict], table_id: str, cache: dict, workers: int = 6) -> None:
-    """并行测时长（只读头尾元数据），并把结果写回 items 与缓存。"""
+def measure_items(
+    items: list[dict], table_id: str, cache: dict, host: str, workers: int = 6
+) -> None:
+    """并行测时长（只读头尾元数据）。只缓存成功结果，失败下次会重试。"""
     if not items:
         return
     total = len(items)
@@ -657,7 +730,7 @@ def measure_items(items: list[dict], table_id: str, cache: dict, workers: int = 
     done = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
-            pool.submit(media.duration_seconds, item["file_token"], table_id, item["size"]): item
+            pool.submit(media.duration_seconds, item["file_token"], table_id, item["size"], host): item
             for item in items
         }
         for future in as_completed(futures):
@@ -668,7 +741,9 @@ def measure_items(items: list[dict], table_id: str, cache: dict, workers: int = 
                 seconds, how = None, str(exc)
             item["duration"] = seconds
             item["how"] = how
-            cache[item["_key"]] = {"duration": seconds, "how": how, "name": item["label"]}
+            # 失败不落缓存：网络抖动、限流都可能在下次恢复正常
+            if seconds is not None:
+                cache[item["_key"]] = {"duration": seconds, "how": how, "name": item["label"]}
             done += 1
             shown = f"{seconds}s" if seconds is not None else "—"
             say(f"  [{done:>2}/{total}] {shown:>8}  {item['label']}")
@@ -686,13 +761,14 @@ def load_candidates(
 
     row_start / row_end 按**数据表当前顺序**的第 N–M 条截取（1 起，含两端）。
     飞书接口不返回界面行号，这里用服务端返回顺序，等价于「未排序视图的左侧行号」。
-    指定区间时需要拉全表（到 row_end 为止）再本地判空，未指定时走服务端筛选（更快）。
+    指定区间时只读到区间末尾（不拉全表）再本地判空，未指定时走服务端筛选（更快）。
     measure_limit 只对体积最小的 N 条真正发请求，其余留空并标注原因。
     """
     base_token, table_id = cfg["base_token"], cfg["table_id"]
     annotator = cfg["field_annotator"]
     time_field = cfg.get("field_time")
     status_field = cfg.get("field_status")
+    id_field = cfg.get("field_id") or ""
 
     conditions = [[annotator, "empty"]]
     if not any_state:
@@ -701,8 +777,8 @@ def load_candidates(
         if status_field:
             conditions.append([status_field, "empty"])
 
-    wanted = [cfg["field_video"], annotator, cfg["field_id"]]
-    for extra in (time_field, status_field):
+    wanted = [cfg["field_video"], annotator]
+    for extra in (id_field, time_field, status_field):
         if extra and extra not in wanted:
             wanted.append(extra)
 
@@ -711,11 +787,13 @@ def load_candidates(
         all_rows = lark.list_records(base_token, table_id, wanted, max_records=row_end)
         start = max(0, (row_start or 1) - 1)
         end = row_end if row_end else len(all_rows)
+        capped = bool(row_end) and len(all_rows) >= (row_end or 0)
+        scope = f"已读取前 {len(all_rows)} 条" if capped else f"全表 {len(all_rows)} 条"
         if start >= len(all_rows):
-            say(f"行范围超出全表：起始第 {start + 1} 条 > 全表 {len(all_rows)} 条")
+            say(f"行范围起点超出可读取范围：第 {start + 1} 条（{scope}）")
             return [], []
         window = all_rows[start:end]
-        say(f"行范围：第 {start + 1}–{min(end, len(all_rows))} 条（全表 {len(all_rows)} 条）")
+        say(f"行范围：第 {start + 1}–{min(end, len(all_rows))} 条（{scope}）")
 
         rows = []
         for row in window:
@@ -740,7 +818,7 @@ def load_candidates(
     for row in rows:
         fields = row["fields"]
         files = lark.attachments(fields.get(cfg["field_video"]))
-        label = lark.cell_text(fields.get(cfg["field_id"])) or row["record_id"]
+        label = (lark.cell_text(fields.get(id_field)) if id_field else "") or row["record_id"]
         if not files:
             empty_rows.append(label)
             continue
@@ -756,8 +834,9 @@ def load_candidates(
             "_key": f"{row['record_id']}:{files[0]['file_token']}",
         }
 
+        # 只有测出过时长才算命中缓存；失败的记录下次会重试
         cached = cache.get(item["_key"])
-        if cached and not refresh:
+        if cached and cached.get("duration") is not None and not refresh:
             item["duration"] = cached.get("duration")
             item["how"] = cached.get("how", "缓存")
         else:
@@ -772,8 +851,9 @@ def load_candidates(
         for item in skipped:
             item["how"] = f"未测（超出体积前 {measure_limit} 条）"
 
-    measure_items(todo, table_id, cache)
-    config.save_cache(cache)
+    measure_items(todo, table_id, cache, media_host(cfg))
+    # 顺手清掉历史遗留的失败条目（0.7.2 之前会把 duration=None 也写进缓存）
+    config.save_cache({key: value for key, value in cache.items() if value.get("duration") is not None})
     for item in candidates:
         item.pop("_key", None)
     return candidates, empty_rows
@@ -793,10 +873,11 @@ def cmd_durations(args: argparse.Namespace) -> int:
         return 1
 
     condition_text = "标注员为空" if args.any_state else "标注员/标注时间/标注状态都为空"
-    problem = row_range_problem(args.row_start, args.row_end)
+    problem = row_range_problem(args.row_start, args.row_end) or positive_problem("--limit", args.limit)
     if problem:
         say(problem)
         return 1
+    max_seconds = effective_max_seconds(cfg, args.max_seconds)
     say("正在读取记录并测时长（只读，不下载视频）…")
     candidates, empty_rows = load_candidates(
         cfg,
@@ -837,11 +918,14 @@ def cmd_durations(args: argparse.Namespace) -> int:
         for reason, num in reasons.most_common(5):
             say(f"  {num} 条｜{reason[:80]}")
 
-    if args.max_seconds is not None:
-        chosen = [i for i in ok if i["duration"] <= args.max_seconds]
-        say(f"时长 ≤ {args.max_seconds}s：{len(chosen)} 条")
-        for item in chosen:
-            say(f"  {item['duration']}s  {item['label']}")
+    if max_seconds is not None:
+        chosen = [i for i in ok if i["duration"] <= max_seconds]
+        if len(chosen) == len(ok):
+            say(f"全部 {len(ok)} 条都在 ≤ {max_seconds:g}s 内")
+        else:
+            say(f"时长 ≤ {max_seconds:g}s：{len(chosen)} 条")
+            for item in chosen:
+                say(f"  {item['duration']}s  {item['label']}")
     return 0
 
 
@@ -857,12 +941,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     init = sub.add_parser("init", help="用表格地址生成配置（不写表）")
     init.add_argument("--url", help="多维表格地址，含 /base/<token>?table=<tbl>")
-    init.add_argument("--name", help="写入标注者列的姓名")
+    init.add_argument("--name", help="写入标注员列的姓名")
     init.add_argument("--video", help="视频附件列名")
-    init.add_argument("--annotator", help="标注者列名")
-    init.add_argument("--id", dest="id_field", help="任务标识列名")
-    init.add_argument("--max", dest="max_seconds", type=float, help="只考虑 N 秒以内的")
+    init.add_argument("--annotator", help="标注员列名")
+    init.add_argument("--time", help="标注时间列名")
+    init.add_argument("--status", help="标注状态列名")
+    init.add_argument("--id", dest="id_field", help="任务标识列名（仅用于显示，可留空）")
+    init.add_argument("--max", dest="max_seconds", type=float, help="默认只考虑 N 秒以内的（0 表示不限）")
     init.add_argument("--limit", type=int, help="单轮最多写几条")
+    init.add_argument("--host", help="媒体接口域名，Lark 国际版填 https://open.larksuite.com")
     init.set_defaults(func=cmd_init)
 
     durations = sub.add_parser("durations", help="列出三字段全空的记录并测时长（只读，不下载视频）")
@@ -870,7 +957,7 @@ def build_parser() -> argparse.ArgumentParser:
     durations.add_argument("--row-start", type=int, help="只看第 N 条起（按数据表顺序，1 起）")
     durations.add_argument("--row-end", type=int, help="只看第 M 条止（含）")
     durations.add_argument("--limit", type=int, help="只测体积最小的 N 条")
-    durations.add_argument("--max", dest="max_seconds", type=float, help="额外列出时长不超过 N 秒的")
+    durations.add_argument("--max", dest="max_seconds", type=float, help="额外列出 N 秒内的（默认用配置值，0 表示不看）")
     durations.add_argument("--refresh", action="store_true", help="忽略缓存重新读取")
     durations.set_defaults(func=cmd_durations)
 
@@ -879,13 +966,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     claim = sub.add_parser("claim", help="按时长取前 N 条写入人员字段（默认只预演）")
     claim.add_argument("--count", type=int, help="要写几条（按升序取前 N 条）")
-    claim.add_argument("--max", dest="max_seconds", type=float, help="只考虑 N 秒以内的")
+    claim.add_argument("--max", dest="max_seconds", type=float, help="只考虑 N 秒以内的（默认用配置值，0 表示不限）")
     claim.add_argument("--any-state", action="store_true", help="放宽为只按标注员为空筛选")
     claim.add_argument("--row-start", type=int, help="只看第 N 条起（按数据表顺序，1 起）")
     claim.add_argument("--row-end", type=int, help="只看第 M 条止（含）")
     claim.add_argument("--yes", action="store_true", help="真正写入（不加则只预演）")
     claim.add_argument("--refresh", action="store_true", help="忽略缓存重新读取时长")
-    claim.add_argument("--watch", type=int, help="每 N 秒重复一轮")
+    claim.add_argument("--watch", type=int, help="每 N 秒重复一轮；本轮没有可写记录也会继续等")
     claim.set_defaults(func=cmd_claim)
 
     rollback = sub.add_parser("rollback", help="按日志撤回自己写过的内容")

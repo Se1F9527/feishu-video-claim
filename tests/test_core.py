@@ -148,6 +148,58 @@ class RowRangeTests(unittest.TestCase):
         self.assertIsNotNone(main.row_range_problem(10, 0))
 
 
+class ArgumentGuardTests(unittest.TestCase):
+    def test_positive_problem(self):
+        self.assertIsNone(main.positive_problem("--count", 5))
+        self.assertIsNone(main.positive_problem("--count", None))
+        self.assertIsNotNone(main.positive_problem("--count", 0))
+        self.assertIsNotNone(main.positive_problem("--watch", -1))
+
+    def test_effective_max_uses_config_then_flag(self):
+        cfg = {"max_seconds": 10}
+        self.assertEqual(main.effective_max_seconds(cfg, None), 10)
+        self.assertEqual(main.effective_max_seconds(cfg, 5), 5)
+        self.assertIsNone(main.effective_max_seconds({"max_seconds": 0}, None))
+
+    def test_media_host_prefers_config(self):
+        self.assertEqual(main.media_host({"media_host": "https://open.larksuite.com/"}), "https://open.larksuite.com")
+        self.assertEqual(main.media_host({"media_host": ""}), media.DEFAULT_HOST)
+
+
+class InitValidationTests(unittest.TestCase):
+    FIELDS = [
+        {"field_name": "视频附件", "type": 17},
+        {"field_name": "标注员", "type": 11},
+        {"field_name": "标注时间", "type": 5},
+        {"field_name": "标注状态", "type": 3},
+    ]
+
+    def run_init(self, fields, extra=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        argv = ["init", "--url", "https://x.feishu.cn/base/bascnT?table=tblT", "--name", "测试"]
+        argv += extra or []
+        args = main.build_parser().parse_args(argv)
+        with mock.patch.object(config, "APP_DIR", Path(tmp.name)), mock.patch.object(
+            lark, "list_fields", return_value=fields
+        ):
+            code = main.cmd_init(args)
+        saved = Path(tmp.name) / "config.json"
+        return code, (json.loads(saved.read_text(encoding="utf-8")) if saved.exists() else None)
+
+    def test_missing_id_field_only_warns(self):
+        # 表里没有「文本」列也要能保存，任务标识列只影响显示
+        code, cfg = self.run_init(self.FIELDS)
+        self.assertEqual(code, 0)
+        self.assertEqual(cfg["claim_name"], "测试")
+
+    def test_missing_video_field_blocks(self):
+        code, cfg = self.run_init([item for item in self.FIELDS if item["field_name"] != "视频附件"])
+        self.assertEqual(code, 1)
+        # 阻塞时不写用户填的内容（模板里是空值）
+        self.assertFalse((cfg or {}).get("claim_name"))
+
+
 class GetRecordsTests(unittest.TestCase):
     def test_reads_back_by_id(self):
         fake = FakeCli(pages=[[rec("r1"), rec("r2")]], manifest=lambda i: "{}")
@@ -192,6 +244,41 @@ class MvhdParseTests(unittest.TestCase):
         with mock.patch.dict("os.environ", {"LARKSUITE_CLI_USER_ACCESS_TOKEN": ""}):
             with self.assertRaises(media.TokenMissing):
                 media.access_token()
+
+    def test_rejects_plain_200_response(self):
+        """服务端忽略 Range 时必须报错，不能把整片读进内存。"""
+        response = FakeResponse(status=200)
+        with mock.patch.dict("os.environ", {"LARKSUITE_CLI_USER_ACCESS_TOKEN": "tok"}):
+            with mock.patch.object(media.urllib.request, "urlopen", return_value=response):
+                with self.assertRaises(media.MediaError):
+                    media.partial_read("ftok", "tbl", 0, 1023)
+        self.assertEqual(response.reads, 0)
+
+    def test_accepts_partial_content(self):
+        response = FakeResponse(status=206, body=b"abc")
+        with mock.patch.dict("os.environ", {"LARKSUITE_CLI_USER_ACCESS_TOKEN": "tok"}):
+            with mock.patch.object(media.urllib.request, "urlopen", return_value=response):
+                self.assertEqual(media.partial_read("ftok", "tbl", 0, 2), b"abc")
+
+
+class FakeResponse:
+    def __init__(self, status, body=b""):
+        self.status = status
+        self.body = body
+        self.reads = 0
+
+    def getcode(self):
+        return self.status
+
+    def read(self):
+        self.reads += 1
+        return self.body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
 
 
 class CellValueTests(unittest.TestCase):

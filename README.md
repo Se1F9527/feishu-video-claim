@@ -28,7 +28,8 @@
 
 依赖环境变量 `LARKSUITE_CLI_USER_ACCESS_TOKEN`（Trae + 飞书插件环境自动注入）；
 缺失时脚本会明确报错，不会退回下载整片。多条记录默认 **6 路并发**读取，逐条打印进度；
-未测出的条目会在结果末尾按原因归类。
+未测出的条目会在结果末尾按原因归类，且**失败不写入缓存**，下次运行会自动重试（成功的才缓存）。
+服务端若忽略 `Range` 返回 200，脚本会立即中止，避免把整片视频读进内存。
 
 ```bash
 python $SKILL durations              # 三字段全空的记录，按时长升序
@@ -185,12 +186,12 @@ https://xxx.feishu.cn/base/bascnxxxxxxxxx?table=tblxxxxxxxx
 ```
 
 授权可用时，`init` 会顺带拉取字段清单并校验列名；列名不是默认值时用
-`--video <视频列> --annotator <标注者列> --id <任务标识列>` 指定。
-之后要改阈值或模式，不必再带地址：
+`--video <视频列> --annotator <标注员列> --time <标注时间列> --status <标注状态列> --id <任务标识列>` 指定。
+`--id` 只用于显示，表里没有该列时只提醒、不阻止保存。之后要改阈值不必再带地址：
 
 ```bash
-python $SKILL init --max 10                          # 以后只考虑 10 秒以内的
-python $SKILL init --mode range --min 6 --max 10      # 改成 6–10 秒
+python $SKILL init --max 10     # 以后 claim/durations 默认只考虑 10 秒以内（0 表示不限）
+python $SKILL init --host https://open.larksuite.com   # Lark 国际版媒体域名
 ```
 
 注意：知识库链接（`/wiki/`）里没有 `base_token`，`init` 会明确报错，请复制 `/base/` 开头的地址。
@@ -202,17 +203,21 @@ python $SKILL init --mode range --min 6 --max 10      # 改成 6–10 秒
   "base_token": "bascnxxxx",
   "table_id": "tblxxxx",
   "field_video": "视频附件",
-  "field_annotator": "标注者",
-  "field_id": "任务序号",
+  "field_annotator": "标注员",
+  "field_time": "标注时间",
+  "field_status": "标注状态",
+  "field_id": "文本",
   "claim_name": "你的名字",
-  "mode": "range",
-  "min_seconds": 8,
-  "max_seconds": 12,
-  "top_n": 10,
-  "max_claims_per_run": 10,
-  "keep_videos": false
+  "open_id": "",
+  "media_host": "",
+  "min_seconds": 0,
+  "max_seconds": 60,
+  "max_claims_per_run": 10
 }
 ```
+
+`max_seconds` 是 `claim` / `durations` 的默认时长上限，`0` 表示不限；命令行 `--max` 覆盖它。
+`media_host` 留空时用 `https://open.feishu.cn`，Lark 国际版填 `https://open.larksuite.com`。
 
 ## 用法
 
@@ -263,13 +268,17 @@ python $SKILL claim --count 3 --row-start 100 --row-end 5000 --max 10 --yes  # �
 
 ## 安全设计
 
-- 只处理「标注员 / 标注时间 / 标注状态」全空的记录，任一非空即跳过；
-- 写入前重新回读该行三字段，仍有值就跳过，绝不覆盖同事已填的内容；
+- 只处理「标注员 / 标注时间 / 标注状态」全空的记录（`--any-state` 时只看标注员），任一非空即跳过；
+- 写入前重新回读该行字段，已有值就跳过，尽量不覆盖同事已填的内容；
 - 写入后轮询回读（最多 6 次），按 `open_id` 确认已归属本人，否则记为失败；
 - 写入的是**人员字段** `[{"id": "<open_id>"}]`，不会写错人名；
-- 单轮写入条数受 `--count` / `max_claims_per_run` 限制；
+- 单轮写入条数受 `--count` / `max_claims_per_run` 限制，`--count`、`--watch` 必须是正整数；
 - 写表默认只预演，必须显式 `--yes`；
 - 日志为 JSONL，`rollback` 只清「当前值仍是本人」的单元格。
+
+> 关于并发：多维表格没有条件更新（compare-and-set），「写前复核」和「批量写入」之间仍有毫秒级窗口，
+> 极小概率与同事同时写到同一行。因此这里的保护是**降低概率 + 事后可核对**（失败入日志、`rollback` 可撤回），
+> 而不是绝对互斥。
 
 ## 隐私
 

@@ -226,6 +226,21 @@ def _manifest_has_more(stdout: str) -> bool | None:
     return flag if isinstance(flag, bool) else None
 
 
+def _manifest_next_offset(stdout: str) -> int | None:
+    """取清单里的 next_offset；没有或不是整数就返回 None，由调用方按条数推进。"""
+    text = stdout.strip()
+    if not text:
+        return None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    value = _deep_find(data, "next_offset")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
 def list_records(
     base_token: str,
     table_id: str,
@@ -294,7 +309,12 @@ def list_records(
                 break
             if not has_more:
                 break
-            offset += len(page)
+            # 优先用服务端给的 next_offset（中途有删除也不会错位）；拿不到再按本页条数推进
+            next_offset = _manifest_next_offset(stdout)
+            if next_offset is not None and next_offset > offset:
+                offset = next_offset
+            else:
+                offset += len(page)
 
     return records
 
@@ -363,44 +383,6 @@ def update_records(
                 "user",
             ]
         )
-
-
-def download_attachment(
-    base_token: str, table_id: str, record_id: str, file_token: str, out_dir: Path
-) -> Path | None:
-    """下载单条记录的附件，返回本地文件路径；拿不到就返回 None。"""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    before = {p.name for p in out_dir.iterdir() if p.is_file()}
-    data = run_json(
-        [
-            "base",
-            "+record-download-attachment",
-            "--base-token",
-            base_token,
-            "--table-id",
-            table_id,
-            "--record-id",
-            record_id,
-            "--file-token",
-            file_token,
-            "--output",
-            str(out_dir),
-            "--overwrite",
-            "--as",
-            "user",
-        ],
-        timeout=600,
-    )
-
-    for key in ("path", "file_path", "saved_to", "local_path", "output"):
-        value = _deep_find(data, key)
-        if isinstance(value, str) and Path(value).is_file():
-            return Path(value)
-
-    new_files = [p for p in out_dir.iterdir() if p.is_file() and p.name not in before]
-    if new_files:
-        return max(new_files, key=lambda p: p.stat().st_mtime)
-    return None
 
 
 def cell_text(value: Any) -> str:

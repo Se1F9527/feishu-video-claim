@@ -4,7 +4,7 @@ display_name: 飞书视频附件挑选
 description: "飞书多维表格视频附件挑选助手——筛出标注为空的记录、用 HTTP Range 只读元数据测出视频时长（不下载视频）、按时长排序，并按指定条数把本人写入「标注员」人员字段。当用户提到飞书多维表格、视频附件、挑选短视频任务、认领任务、按时长排序时使用。"
 license: MIT
 metadata:
-  version: 0.7.1
+  version: 0.7.2
 ---
 
 # 飞书视频附件挑选
@@ -97,7 +97,9 @@ PowerShell 下路径要加引号。五个动作：`init`、`probe`、`durations`
 | 直接抢 / 确认写入 | 同上加 `--yes` |
 | 帮我盯着，有新任务就抢 | `claim --count N --yes --watch 120` |
 | 撤回昨天抢错的 | `rollback`，必要时 `rollback --log <路径> --yes` |
-| 以后只看 10 秒内的 | `init --max 10`（沿用已配置的表格） |
+| 以后只看 10 秒内的 | `init --max 10`（沿用已配置的表格，`claim`/`durations` 默认生效；`--max 0` 取消） |
+| Lark 国际版 / 域名不同 | `init --host https://open.larksuite.com` |
+| 列名不是默认的 | `init --video … --annotator … --time … --status … --id …` |
 
 ## 执行规程
 
@@ -111,9 +113,11 @@ PowerShell 下路径要加引号。五个动作：`init`、`probe`、`durations`
 
 ## 安全红线
 
-- 只处理「标注员 / 标注时间 / 标注状态」全空的记录；写入前重新回读，任一非空即跳过，绝不覆盖他人。
+- 只处理「标注员 / 标注时间 / 标注状态」全空的记录（`--any-state` 时只看标注员），写入前重新回读，任一非空即跳过。
 - 写入后轮询回读，按 `open_id` 确认归属，否则记为失败并说明。
-- 单轮写入条数受 `--count` 与 `max_claims_per_run` 约束，不要擅自调大。
+- 多维表格没有条件更新，写前复核与批量写入之间存在毫秒级窗口；保护目标是「低概率 + 可核对 + 可撤回」，
+  向用户说明时不要承诺绝对不覆盖。
+- 单轮写入条数受 `--count` 与 `max_claims_per_run` 约束，不要擅自调大；`--count`、`--watch` 必须是正整数。
 - 不修改字段、视图、表结构；不删除他人内容。
 - 撤回只清「当前值仍是本人」的单元格。
 
@@ -121,8 +125,8 @@ PowerShell 下路径要加引号。五个动作：`init`、`probe`、`durations`
 
 | 参数 | 含义 |
 |---|---|
-| `--count N` | 要写几条（按时长升序取前 N 条） |
-| `--max N` | 只考虑 N 秒以内的（`durations --max` 则用于列出） |
+| `--count N` | 要写几条（按时长升序取前 N 条，必须 > 0） |
+| `--max N` | 只考虑 N 秒以内的；不传时用配置里的 `max_seconds`（`0` 表示不限） |
 | `--row-start N` | 只看第 N 行起（1 起，含该行） |
 | `--row-end M` | 只看第 M 行止（含该行）；可与 `--row-start` 组成区间 |
 | `--yes` | 真正写入；不加即预演 |
@@ -159,14 +163,21 @@ PowerShell 下路径要加引号。五个动作：`init`、`probe`、`durations`
 
 - 需要环境变量 `LARKSUITE_CLI_USER_ACCESS_TOKEN`（Trae + 飞书插件环境自动注入）；
 - 缺失时脚本会明确报错，不会退回下载整片；
+- 只接受 HTTP 206（分段响应）；服务端忽略 Range 返回 200 时立刻中止，不把整片读进内存；
 - 多条记录**并行测**（默认 6 路），逐条打印进度，比串行快数倍；
-- 结果按 `记录ID:file_token` 缓存，重跑不重复读；未测出的会汇总原因。
+- 结果按 `记录ID:file_token` 缓存，重跑不重复读；**失败不缓存**，下次自动重试；
+- 未测出的会汇总原因；默认域名 `open.feishu.cn`，Lark 国际版用 `init --host https://open.larksuite.com`。
 
 ## 常见问题
 
 - **一条都没命中**：先跑 `durations` 看真实时长分布，再用 `--max` 放宽或提高 `--count`。
+- **`claim` 比以前少了很多条**：多半是配置里 `max_seconds` 在生效（默认 60，`init --max` 设置过会保留）。
+  用 `claim --max 0` 或 `init --max 0` 取消上限。
 - **大量"时长未知"**：附件可能不是 mp4/mov，或 `moov` 超出尾 512KB 范围（脚本会扩大到 2MB）；
-  结果末尾会按原因归类（HTTP 错误 / 未找到 mvhd / 缺少访问令牌）。
+  结果末尾会按原因归类（HTTP 错误 / 未找到 mvhd / 缺少访问令牌 / 服务端忽略 Range）。
+  这些记录不会进缓存，下次运行会重新尝试。
+- **Lark 国际版报 404 / 401**：媒体域名要用 `init --host https://open.larksuite.com`（或设环境变量
+  `FEISHU_VIDEO_PICK_HOST`）。
 - **抓不到时长且报令牌缺失**：`LARKSUITE_CLI_USER_ACCESS_TOKEN` 没注入。在 Trae 里启用并授权
   飞书插件，再跑 `probe` 确认（该行应显示「已注入」）。
 - **`probe` 说授权异常但能读到字段**：Trae 下凭证由宿主托管，`lark-cli auth status` 会报
