@@ -143,6 +143,15 @@ def positive_problem(label: str, value: int | None) -> str | None:
     return None
 
 
+def has_person_id(value) -> bool:
+    """人员字段是否已填人（回读偶尔只给 id、不给显示名）。
+
+    注意：cell_text 对只有 id 的人员值会返回空串，所以判空不能只看文本。
+    """
+    items = value if isinstance(value, list) else [value]
+    return any(isinstance(item, dict) and item.get("id") for item in items)
+
+
 # --------------------------------------------------------------------------- init
 
 
@@ -459,12 +468,34 @@ def cmd_claim(args: argparse.Namespace) -> int:
             return 1
 
         result = apply_claims(cfg, chosen, open_id, any_state=args.any_state)
+        occupied = [row for row in result["skipped"] if row.get("kind") == "occupied"]
+        unreadable = [row for row in result["skipped"] if row.get("kind") != "occupied"]
+        conflicts = [row for row in result["failed"] if row.get("kind") == "conflict"]
+        others = [row for row in result["failed"] if row.get("kind") != "conflict"]
         say("")
-        say(f"成功 {result['ok']} 条，跳过 {len(result['skipped'])} 条，失败 {len(result['failed'])} 条")
+        say(
+            f"成功 {result['ok']} 条｜跳过 {len(result['skipped'])} 条"
+            f"（已被占用 {len(occupied)}、读不到 {len(unreadable)}）｜"
+            f"失败 {len(result['failed'])} 条（撞车 {len(conflicts)}、其他 {len(others)}）"
+        )
         for row in result["skipped"]:
             say(f"  跳过 {row['label']}：{row['reason']}")
         for row in result["failed"]:
             say(f"  失败 {row['label']}：{row['reason']}")
+
+        # 撞车是被动发现的重要信息，单独提示，避免淹没在“失败”里
+        if conflicts:
+            say("")
+            say("== 撞车提示 ==")
+            for row in conflicts:
+                say(f"  {row['label']}：写入后已被改成「{row.get('current') or '未知'}」")
+            say(
+                "  说明：这一行在你写入前后被同事同时认领，当前归属对方。"
+                "建议换一条重新认领，不要重复写同一行。"
+            )
+        if occupied:
+            say("")
+            say(f"  另有 {len(occupied)} 条在写入前已被别人先认领，已自动跳过。")
         say(f"日志：{result['log']}")
 
         if not args.watch:
@@ -490,11 +521,12 @@ def apply_claims(cfg: dict, chosen: list[dict], open_id: str, any_state: bool = 
     for row in chosen:
         cells = current.get(row["record_id"])
         if cells is None:
-            skipped.append({**row, "reason": "回读不到该记录"})
+            skipped.append({**row, "kind": "unreadable", "reason": "回读不到该记录"})
             log_event(
                 {
                     "ts": now_iso(),
                     "action": "skip",
+                    "kind": "unreadable",
                     "record_id": row["record_id"],
                     "label": row["label"],
                     "duration": row["duration"],
@@ -504,16 +536,20 @@ def apply_claims(cfg: dict, chosen: list[dict], open_id: str, any_state: bool = 
             continue
 
         # 复核口径与筛选一致（默认三字段、any_state 只看标注员）：任一非空都视为已被处理
-        occupied = [
-            f"{key}={lark.cell_text(cells.get(key))}" for key in guard_fields if lark.cell_text(cells.get(key))
-        ]
+        occupied = []
+        for key in guard_fields:
+            value = cells.get(key)
+            text = lark.cell_text(value)
+            if text or has_person_id(value):
+                occupied.append(f"{key}={text or '已填写'}")
         if occupied:
             reason = "已被占用：" + "／".join(occupied)
-            skipped.append({**row, "reason": reason})
+            skipped.append({**row, "kind": "occupied", "reason": reason})
             log_event(
                 {
                     "ts": now_iso(),
                     "action": "skip",
+                    "kind": "occupied",
                     "record_id": row["record_id"],
                     "label": row["label"],
                     "duration": row["duration"],
@@ -529,13 +565,18 @@ def apply_claims(cfg: dict, chosen: list[dict], open_id: str, any_state: bool = 
             lark.update_records(base_token, table_id, updates)
         except lark.LarkError as exc:
             say(f"批量写入失败：{lark.brief_error(exc)}")
-            failed = [{**row, "reason": "批量写入失败"} for row in chosen if row["record_id"] in updates]
+            failed = [
+                {**row, "kind": "write_error", "reason": "批量写入失败"}
+                for row in chosen
+                if row["record_id"] in updates
+            ]
             for row in failed:
                 # 批量接口整体失败时无法确定哪些已落库，记下来供事后核对
                 log_event(
                     {
                         "ts": now_iso(),
                         "action": "fail",
+                        "kind": "write_error",
                         "record_id": row["record_id"],
                         "label": row["label"],
                         "duration": row["duration"],
@@ -596,13 +637,18 @@ def apply_claims(cfg: dict, chosen: list[dict], open_id: str, any_state: bool = 
                 }
             )
         else:
-            actual = lark.cell_text(raw) or "（空）"
-            reason = f"回读不一致：{actual}" if actual != "（空）" else "写入后仍未生效（回读为空）"
-            failed.append({**row, "reason": reason})
+            # 回读里有别人 → 撞车；完全为空 → 异步还没生效或写入被拒
+            conflict = bool(actual_ids)
+            actual = lark.cell_text(raw) or ("他人" if conflict else "（空）")
+            reason = f"回读不一致：{actual}" if conflict else "写入后仍未生效（回读为空）"
+            failed.append(
+                {**row, "kind": "conflict" if conflict else "not_effective", "reason": reason, "current": actual}
+            )
             log_event(
                 {
                     "ts": now_iso(),
                     "action": "fail",
+                    "kind": "conflict" if conflict else "not_effective",
                     "record_id": record_id,
                     "label": row["label"],
                     "duration": row["duration"],

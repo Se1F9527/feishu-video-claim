@@ -1,6 +1,6 @@
 {
   "name": "feishu-video-pick",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "飞书多维表格视频附件挑选：只读元数据测时长，按时长排序并把本人写入标注员字段。",
   "author": {
     "name": "Se1F9527",

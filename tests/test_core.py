@@ -200,6 +200,46 @@ class InitValidationTests(unittest.TestCase):
         self.assertFalse((cfg or {}).get("claim_name"))
 
 
+class ApplyClaimsTests(unittest.TestCase):
+    CFG = {
+        "base_token": "b",
+        "table_id": "t",
+        "field_annotator": "标注员",
+        "field_time": "标注时间",
+        "field_status": "标注状态",
+        "claim_name": "我",
+    }
+    ROW = [{"record_id": "r1", "label": "L1", "duration": 1.0}]
+
+    def run_apply(self, reads):
+        seq = iter(reads)
+
+        def fake_get(*_args, **_kwargs):
+            return next(seq)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            config, "APP_DIR", Path(tmp)
+        ), mock.patch.object(lark, "get_records", side_effect=fake_get), mock.patch.object(
+            lark, "update_records", return_value=None
+        ) as updater:
+            result = main.apply_claims(self.CFG, self.ROW, "ou_me")
+        return result, updater
+
+    def test_conflict_is_classified(self):
+        # 写前为空，写后回读变成别人 → 撞车
+        result, _ = self.run_apply([{"r1": {}}, {"r1": {"标注员": [{"id": "ou_other", "name": "同事"}]}}])
+        self.assertEqual(result["ok"], 0)
+        self.assertEqual(result["failed"][0]["kind"], "conflict")
+        self.assertEqual(result["failed"][0]["current"], "同事")
+
+    def test_occupied_before_write_is_skipped(self):
+        # 写前就已被别人填了 → 跳过，且不发写入请求
+        result, updater = self.run_apply([{"r1": {"标注员": [{"id": "ou_other"}]}}])
+        self.assertEqual(result["skipped"][0]["kind"], "occupied")
+        updater.assert_not_called()
+
+
+
 class GetRecordsTests(unittest.TestCase):
     def test_reads_back_by_id(self):
         fake = FakeCli(pages=[[rec("r1"), rec("r2")]], manifest=lambda i: "{}")
