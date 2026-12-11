@@ -27,19 +27,49 @@
 | **Range 只读元数据** | **约 24 MB** | 与整包解析结果完全一致 |
 
 依赖环境变量 `LARKSUITE_CLI_USER_ACCESS_TOKEN`（Trae + 飞书插件环境自动注入）；
-缺失时脚本会明确报错，不会退回下载整片。
+缺失时脚本会明确报错，不会退回下载整片。多条记录默认 **6 路并发**读取，逐条打印进度；
+未测出的条目会在结果末尾按原因归类。
 
 ```bash
 python $SKILL durations              # 三字段全空的记录，按时长升序
 python $SKILL durations --max 10     # 额外列出 10 秒内的
-python $SKILL durations --limit 10   # 只测体积最小的 10 条
+python $SKILL durations --limit 10   # 只对体积最小的 10 条真正发请求
 python $SKILL durations --row-start 100 --row-end 5000   # 只看第 100–5000 行
 ```
 
-## 依赖
+## 依赖与授权
 
-- Python 3.9+（只用标准库，不需要 pip install）
-- `lark-cli` 在 PATH 上（随飞书 / Lark 客户端的能力插件提供，也可单独安装）
+| 组件 | 用途 | 说明 |
+|---|---|---|
+| Python 3.9+ | 运行脚本 | 只用标准库，不需要 `pip install` |
+| **飞书 / Lark 官方插件** | 提供 `lark-cli`、托管凭证、注入媒体令牌 | Trae 内置 `trae-remote-official:lark`；独立使用时装单机版 `lark-cli` |
+| 目标多维表格的编辑权限 | 写入「标注员」人员字段 | 只读权限只能跑 `durations`，写不进去 |
+
+**所需 scope**
+
+| scope | 何时需要 |
+|---|---|
+| `wiki:node:retrieve` | 表格地址是 `/wiki/` 链接，需要解析出 base_token |
+| `base:field:read` | `init` 校验列名、`probe` 体检 |
+| `base:record:read` | 读记录、写前复核、Range 读附件元数据 |
+| `base:record:update` | `claim` 写入、`rollback` 撤回 |
+
+只跑 `durations`（只看时长）时不需要 `base:record:update`。
+
+**两种授权路径**
+
+- **在 Trae 里**：首次使用飞书能力时客户端弹出授权，授权后凭证由客户端托管。
+  此时 `lark-cli auth status` 会返回 `"credentials are provided externally"`，**这是正常的**，
+  表示凭证由宿主提供；`probe` 会显示「由宿主托管」，可继续使用。
+- **独立命令行**：`lark-cli config init` 扫码登录，权限等于你本人账号。
+
+**媒体读取令牌**
+
+Range 读视频头尾依赖环境变量 `LARKSUITE_CLI_USER_ACCESS_TOKEN`，由飞书插件自动注入：
+
+- `probe` 会显示「已注入 / 未注入」；
+- 未注入时 `durations` / `claim` 会明确报「缺少访问令牌」，**不会**退回去下载整片；
+- 修复方式只有启用并授权飞书插件后重跑，纯命令行下无法替代。
 
 技能本身不依赖任何特定客户端：`.trae-plugin/plugin.json` 只是清单包装，真正的能力都在
 `skills/feishu-video-pick/`（`SKILL.md` + `scripts/`）里，与宿主无关。
@@ -80,11 +110,11 @@ skill 目录自带脚本，复制过去就能用，不需要额外安装或构�
 
 ```bash
 git clone https://github.com/Se1F9527/feishu-video-claim.git
-mkdir -p ~/.trae-cn/plugins/local/feishu-video-pick/0.6.2
-cp -r feishu-video-claim/* ~/.trae-cn/plugins/local/feishu-video-pick/0.6.2/
+mkdir -p ~/.trae-cn/plugins/local/feishu-video-pick/0.7.0
+cp -r feishu-video-claim/* ~/.trae-cn/plugins/local/feishu-video-pick/0.7.0/
 ```
 
-Windows 下目标路径是 `C:\Users\<你>\.trae-cn\plugins\local\feishu-video-pick\0.6.2\`。
+Windows 下目标路径是 `C:\Users\<你>\.trae-cn\plugins\local\feishu-video-pick\0.7.0\`。
 升级时换成新版本号的目录，旧版本目录删掉，避免同一技能被注册两次。
 
 **完全退出客户端再启动**（不是关窗口，插件只在启动时扫描）。

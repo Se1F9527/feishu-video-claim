@@ -1,5 +1,25 @@
 # CHANGELOG
 
+## 0.7.0
+
+### 新增与优化
+
+- **并行测时长**：`durations` / `claim` 默认 6 路并发读元数据，逐条打印进度，多条目时明显更快。
+- **`--limit` 真正省流量**：以前先测完全部再按体积截断；现在只对体积最小的 N 条发请求，
+  其余标记「未测（超出体积前 N 条）」。
+- **行区间更省事**：`--row-end 5000` 只读到第 5000 条就停，不再拉全表；
+  起始行超出总行数、`--row-start` 大于 `--row-end` 都会先拦下并说明。
+- **`probe` 体检更完整**：显示 `LARKSUITE_CLI_USER_ACCESS_TOKEN` 是否注入、当前用户 open_id、
+  时长缓存条数；Trae 托管凭证（`credentials are provided externally`）不再误报为「未授权」。
+- **open_id 缓存**：首次取到后写回配置，后续 `claim` / `rollback` 不再额外调接口。
+- **未测出原因归类**：结果末尾按 HTTP 错误 / 未找到 mvhd / 缺少令牌等汇总，便于定位。
+
+### 文档
+
+- 新增「依赖与授权」章节：必需的 Trae 飞书插件、`lark-cli`、Python 版本、所需 scope
+  （`wiki:node:retrieve`、`base:field:read`、`base:record:read`、`base:record:update`）、
+  媒体令牌来源，以及 Trae 托管凭证与独立命令行扫码两种授权路径的差别。
+
 ## 0.6.2
 
 ### 新增

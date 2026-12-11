@@ -15,6 +15,7 @@ SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "feishu-video-pick
 sys.path.insert(0, str(SCRIPTS))
 
 from lib import config, lark, media  # noqa: E402
+import main  # noqa: E402
 
 
 def box(kind: bytes, payload: bytes) -> bytes:
@@ -118,6 +119,33 @@ class ListRecordsTests(unittest.TestCase):
         fake = FakeCli(pages=[[rec("r1")]], manifest=lambda i: {"has_more": False})
         self.run_list(fake, limit=5)
         self.assertFalse(Path(fake.workdirs[0]).exists())
+
+    def test_max_records_stops_early(self):
+        # 只要前 N 条（行区间用得到），取够就停，不翻多余页
+        fake = FakeCli(
+            pages=[[rec("r1"), rec("r2")], [rec("r3"), rec("r4")]],
+            manifest=lambda i: {"has_more": True},
+        )
+        with mock.patch.object(lark, "run", fake):
+            rows = lark.list_records("base", "tbl", ["标注者"], limit=2, max_records=3)
+        self.assertEqual([r["record_id"] for r in rows], ["r1", "r2", "r3"])
+        self.assertEqual(len(fake.calls), 2)
+
+
+class RowRangeTests(unittest.TestCase):
+    def test_accepts_plain_range(self):
+        self.assertIsNone(main.row_range_problem(100, 5000))
+
+    def test_accepts_open_ended(self):
+        self.assertIsNone(main.row_range_problem(100, None))
+        self.assertIsNone(main.row_range_problem(None, 5000))
+
+    def test_rejects_reversed_range(self):
+        self.assertIn("写反了", main.row_range_problem(5000, 100) or "")
+
+    def test_rejects_non_positive(self):
+        self.assertIsNotNone(main.row_range_problem(0, 10))
+        self.assertIsNotNone(main.row_range_problem(10, 0))
 
 
 class GetRecordsTests(unittest.TestCase):

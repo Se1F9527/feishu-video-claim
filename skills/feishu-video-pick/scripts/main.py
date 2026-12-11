@@ -22,9 +22,12 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import shutil
 import sys
 import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
@@ -92,6 +95,29 @@ def log_event(entry: dict) -> Path:
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
     return path
+
+
+def row_range_problem(row_start: int | None, row_end: int | None) -> str | None:
+    """校验行区间参数；有问题返回一句人话，没问题返回 None。"""
+    if row_start is not None and row_start < 1:
+        return f"--row-start 从 1 开始，你给的是 {row_start}"
+    if row_end is not None and row_end < 1:
+        return f"--row-end 从 1 开始，你给的是 {row_end}"
+    if row_start is not None and row_end is not None and row_start > row_end:
+        return f"行范围写反了：--row-start {row_start} 大于 --row-end {row_end}"
+    return None
+
+
+def resolve_open_id(cfg: dict) -> str:
+    """取当前用户的 open_id；首次取到后写回配置，后续不再调接口。"""
+    open_id = str(cfg.get("open_id") or "").strip()
+    if open_id:
+        return open_id
+    fetched = lark.current_user().get("open_id", "")
+    if fetched:
+        cfg["open_id"] = fetched
+        config.save(cfg)
+    return fetched
 
 
 # --------------------------------------------------------------------------- init
@@ -207,13 +233,17 @@ def cmd_probe(args: argparse.Namespace) -> int:
     say(f"lark-cli：{exe}")
 
     status = lark.auth_status()
+    info = (status or {}).get("error") or {}
+    message = str(info.get("message") or json.dumps(status, ensure_ascii=False)[:300])
+    hosted = "provided externally" in message
     ok = isinstance(status, dict) and status.get("ok") is not False
-    say(f"授权状态：{'正常' if ok else '未完成或异常'}")
-    if not ok:
-        error = (status or {}).get("error") or {}
-        message = error.get("message") or json.dumps(status, ensure_ascii=False)[:300]
+    if hosted:
+        say("授权状态：由宿主托管（Trae 飞书插件提供凭证，无需扫码登录）")
+    else:
+        say(f"授权状态：{'正常' if ok else '未完成或异常'}")
+    if not ok and not hosted:
         say(f"  原因：{message}")
-        say("  处理：运行 lark-cli config init，按提示扫码授权后重试。")
+        say("  处理：在 Trae 里完成「飞书 / Lark」插件授权；独立命令行下运行 lark-cli config init 扫码。")
 
     missing = config.missing_required(cfg)
     if missing:
@@ -274,6 +304,24 @@ def cmd_probe(args: argparse.Namespace) -> int:
     else:
         say("样本记录：读取到 0 条，请确认表格是否有数据。")
 
+    say("")
+    say(f"== 环境与授权 ==")
+    token_state = "已注入" if (os.environ.get("LARKSUITE_CLI_USER_ACCESS_TOKEN") or "").strip() else "未注入"
+    say(f"媒体读取令牌 LARKSUITE_CLI_USER_ACCESS_TOKEN：{token_state}")
+    if token_state == "未注入":
+        say("  影响：durations / claim 读不出时长（会提示缺少访问令牌）。")
+        say("  处理：在 Trae 里启用「飞书 / Lark」插件并完成授权后重试。")
+
+    open_id = str(cfg.get("open_id") or "").strip()
+    if not open_id:
+        try:
+            open_id = resolve_open_id(cfg)
+        except lark.LarkError as exc:
+            say(f"取当前用户 open_id 失败：{lark.brief_error(exc)}")
+    say(f"当前用户 open_id：{open_id or '（取不到，claim 需要它来写入人员字段）'}")
+    cache = config.load_cache()
+    say(f"时长缓存：{len(cache)} 条")
+
     if problems:
         say("")
         say("结论：配置需要修正")
@@ -307,6 +355,10 @@ def cmd_claim(args: argparse.Namespace) -> int:
 
     count = args.count if args.count is not None else cfg["max_claims_per_run"]
     condition_text = "标注员为空" if args.any_state else "标注员/标注时间/标注状态都为空"
+    problem = row_range_problem(args.row_start, args.row_end)
+    if problem:
+        say(problem)
+        return 1
 
     while True:
         say(f"正在读取记录并测时长（只读，不下载视频）…")
@@ -327,7 +379,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
             return 0
 
         chosen = ok[:count]
-        open_id = cfg.get("open_id") or lark.current_user().get("open_id", "")
+        open_id = resolve_open_id(cfg)
         print_plan(chosen, cfg, open_id)
 
         if not args.yes:
@@ -533,7 +585,7 @@ def cmd_rollback(args: argparse.Namespace) -> int:
 
     field = cfg["field_annotator"]
     name = cfg["claim_name"]
-    open_id = cfg.get("open_id") or lark.current_user().get("open_id", "")
+    open_id = resolve_open_id(cfg)
     say(f"日志：{path}")
     say(f"认领记录：{len(entries)} 条，姓名「{name}」　open_id {open_id or '（未取到）'}")
 
@@ -587,18 +639,55 @@ def cmd_rollback(args: argparse.Namespace) -> int:
     return 0
 
 
+def measure_items(items: list[dict], table_id: str, cache: dict, workers: int = 6) -> None:
+    """并行测时长（只读头尾元数据），并把结果写回 items 与缓存。"""
+    if not items:
+        return
+    total = len(items)
+    try:
+        media.access_token()
+    except media.TokenMissing as exc:
+        say(str(exc))
+        for item in items:
+            item["duration"] = None
+            item["how"] = "缺少访问令牌"
+        return
+
+    say(f"测时长：{total} 条（并行 {workers}，只读头尾元数据）…")
+    done = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(media.duration_seconds, item["file_token"], table_id, item["size"]): item
+            for item in items
+        }
+        for future in as_completed(futures):
+            item = futures[future]
+            try:
+                seconds, how = future.result()
+            except (media.TokenMissing, media.MediaError) as exc:
+                seconds, how = None, str(exc)
+            item["duration"] = seconds
+            item["how"] = how
+            cache[item["_key"]] = {"duration": seconds, "how": how, "name": item["label"]}
+            done += 1
+            shown = f"{seconds}s" if seconds is not None else "—"
+            say(f"  [{done:>2}/{total}] {shown:>8}  {item['label']}")
+
+
 def load_candidates(
     cfg: dict,
     any_state: bool = False,
     refresh: bool = False,
     row_start: int | None = None,
     row_end: int | None = None,
+    measure_limit: int | None = None,
 ) -> tuple[list[dict], list[str]]:
     """筛出目标记录并测时长（Range 只读，不下载视频）。返回 (候选列表, 无附件标识列表)。
 
     row_start / row_end 按**数据表当前顺序**的第 N–M 条截取（1 起，含两端）。
     飞书接口不返回界面行号，这里用服务端返回顺序，等价于「未排序视图的左侧行号」。
-    指定区间时需要拉全表再本地判空，未指定时走服务端筛选（更快）。
+    指定区间时需要拉全表（到 row_end 为止）再本地判空，未指定时走服务端筛选（更快）。
+    measure_limit 只对体积最小的 N 条真正发请求，其余留空并标注原因。
     """
     base_token, table_id = cfg["base_token"], cfg["table_id"]
     annotator = cfg["field_annotator"]
@@ -618,10 +707,13 @@ def load_candidates(
             wanted.append(extra)
 
     if row_start or row_end:
-        # 全表按顺序取区间，再在区间内判空
-        all_rows = lark.list_records(base_token, table_id, wanted)
+        # 只拉到区间末尾即可，不必取全表
+        all_rows = lark.list_records(base_token, table_id, wanted, max_records=row_end)
         start = max(0, (row_start or 1) - 1)
         end = row_end if row_end else len(all_rows)
+        if start >= len(all_rows):
+            say(f"行范围超出全表：起始第 {start + 1} 条 > 全表 {len(all_rows)} 条")
+            return [], []
         window = all_rows[start:end]
         say(f"行范围：第 {start + 1}–{min(end, len(all_rows))} 条（全表 {len(all_rows)} 条）")
 
@@ -644,6 +736,7 @@ def load_candidates(
     cache = config.load_cache()
     candidates: list[dict] = []
     empty_rows: list[str] = []
+    todo: list[dict] = []
     for row in rows:
         fields = row["fields"]
         files = lark.attachments(fields.get(cfg["field_video"]))
@@ -660,21 +753,29 @@ def load_candidates(
             "size_mb": round(files[0].get("size", 0) / 1024 / 1024, 1),
             "duration": None,
             "how": "",
+            "_key": f"{row['record_id']}:{files[0]['file_token']}",
         }
 
-        key = f"{item['record_id']}:{item['file_token']}"
-        cached = cache.get(key)
+        cached = cache.get(item["_key"])
         if cached and not refresh:
             item["duration"] = cached.get("duration")
             item["how"] = cached.get("how", "缓存")
         else:
-            seconds, how = media.duration_seconds(item["file_token"], table_id, item["size"])
-            item["duration"] = seconds
-            item["how"] = how
-            cache[key] = {"duration": seconds, "how": how, "name": item["label"]}
+            todo.append(item)
         candidates.append(item)
 
+    # 只测体积最小的 N 条时，先按体积预筛再发请求，避免白读
+    if measure_limit and len(todo) > measure_limit:
+        todo.sort(key=lambda item: item["size"])
+        skipped = todo[measure_limit:]
+        todo = todo[:measure_limit]
+        for item in skipped:
+            item["how"] = f"未测（超出体积前 {measure_limit} 条）"
+
+    measure_items(todo, table_id, cache)
     config.save_cache(cache)
+    for item in candidates:
+        item.pop("_key", None)
     return candidates, empty_rows
 
 
@@ -692,6 +793,10 @@ def cmd_durations(args: argparse.Namespace) -> int:
         return 1
 
     condition_text = "标注员为空" if args.any_state else "标注员/标注时间/标注状态都为空"
+    problem = row_range_problem(args.row_start, args.row_end)
+    if problem:
+        say(problem)
+        return 1
     say("正在读取记录并测时长（只读，不下载视频）…")
     candidates, empty_rows = load_candidates(
         cfg,
@@ -699,21 +804,16 @@ def cmd_durations(args: argparse.Namespace) -> int:
         refresh=args.refresh,
         row_start=args.row_start,
         row_end=args.row_end,
+        measure_limit=args.limit,
     )
     say(f"{condition_text}：有视频附件 {len(candidates)} 条｜无附件 {len(empty_rows)} 条")
 
-    measured = candidates
-    if args.limit:
-        measured = sorted(candidates, key=lambda item: item["size"])[: args.limit]
-        say(f"按体积升序只测前 {len(measured)} 条")
+    if not candidates:
+        say("没有符合条件的记录，未生成报表。")
+        return 0
 
-    for index, item in enumerate(measured, start=1):
-        say(
-            f"  {index:>2}/{len(measured)}  {item['size_mb']:>6}MB  "
-            f"{('%.2fs' % item['duration']) if item['duration'] else '—':>8}  {item['label']}"
-        )
-
-    ok = sorted([i for i in measured if i["duration"] is not None], key=lambda i: i["duration"])
+    ok = sorted([i for i in candidates if i["duration"] is not None], key=lambda i: i["duration"])
+    missing = [i for i in candidates if i["duration"] is None]
     report = config.ensure_dirs()["reports"] / "durations.csv"
     with report.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.writer(handle)
@@ -724,13 +824,18 @@ def cmd_durations(args: argparse.Namespace) -> int:
             )
 
     say("")
-    say(f"== 按时长升序（{len(ok)}/{len(measured)} 条测出）==")
+    say(f"== 按时长升序（{len(ok)}/{len(candidates)} 条测出）==")
     for index, item in enumerate(ok, start=1):
         say(f"  {index:>2}. {item['duration']:>6}s  {item['size_mb']:>7}MB  {item['label']}")
     say("")
     say(f"明细：{report}")
     if empty_rows:
         say(f"另有 {len(empty_rows)} 条没有附件，未计入")
+    if missing:
+        reasons = Counter(item["how"] or "未知原因" for item in missing)
+        say(f"未测出 {len(missing)} 条：")
+        for reason, num in reasons.most_common(5):
+            say(f"  {num} 条｜{reason[:80]}")
 
     if args.max_seconds is not None:
         chosen = [i for i in ok if i["duration"] <= args.max_seconds]

@@ -233,14 +233,24 @@ def list_records(
     limit: int = 2000,
     max_pages: int = 50,
     filter_json: dict | None = None,
+    max_records: int | None = None,
 ) -> list[dict[str, Any]]:
-    """拉取记录。ndjson 输出到临时文件，避免长文本占满对话上下文。"""
+    """拉取记录。ndjson 输出到临时文件，避免长文本占满对话上下文。
+
+    max_records 用于只关心前 N 条的场景（如按行区间筛选），取够就停，不翻多余页。
+    """
     records: list[dict[str, Any]] = []
     seen: set[str] = set()
     offset = 0
     with tempfile.TemporaryDirectory(prefix="lvc_") as tmp:
         work_dir = Path(tmp)
         for _ in range(max_pages):  # 防止死循环
+            page_size = limit
+            if max_records:
+                remaining = max_records - len(records)
+                if remaining <= 0:
+                    break
+                page_size = min(limit, remaining)
             out_name = f"records_{offset}.ndjson"
             args = [
                 "base",
@@ -252,7 +262,7 @@ def list_records(
                 "--format",
                 "ndjson",
                 "--limit",
-                str(limit),
+                str(page_size),
                 "--offset",
                 str(offset),
                 "--output",
@@ -271,7 +281,7 @@ def list_records(
             fresh = [row for row in page if row["record_id"] not in seen]
 
             # 一页没取满就一定到底了；取满时以清单为准，清单不可读则按「还有下一页」处理
-            more = len(page) >= limit
+            more = len(page) >= page_size
             flag = _manifest_has_more(stdout) if more else None
             has_more = more if flag is None else flag
             # 没有新记录说明接口没按 offset 翻页，再问也是同一页，立即停
@@ -279,6 +289,9 @@ def list_records(
                 break
             seen.update(row["record_id"] for row in fresh)
             records.extend(fresh)
+            if max_records and len(records) >= max_records:
+                records = records[:max_records]
+                break
             if not has_more:
                 break
             offset += len(page)
