@@ -16,7 +16,7 @@ metadata:
 1. `lark-cli` 在 PATH 上（随飞书/Lark 能力插件提供，或单独安装；与当前宿主客户端无关）；
 2. 已完成 `lark-cli config init` 扫码授权（用户身份，权限等于本人文档权限）；
 3. `~/.feishu-video-claim/config.json` 里填好 `base_token`、`table_id`、三个字段名、`claim_name`；
-4. Python 3.9+（仅用标准库，无需 pip 安装；ffprobe 可选，装了能兜底解析非 mp4 格式）。
+4. Python 3.9+（仅用标准库，无需 pip 安装）。
 
 配置缺失时先跑 `init`：粘贴表格地址和姓名即可生成配置，授权可用时还会校验列名。
 
