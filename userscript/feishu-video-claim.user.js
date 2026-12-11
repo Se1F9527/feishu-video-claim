@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         飞书多维表格 · 视频任务认领助手
 // @namespace    https://github.com/Se1F9527/feishu-video-claim
-// @version      0.2.1
+// @version      0.2.2
 // @description  在飞书多维表格里逐行打开附件视频读取时长，挑出短视频并把姓名回填到标注者列。纯前端模拟人工操作，不调用开放平台接口，不需要企业授权。
 // @author       Se1F9527
 // @match        https://*.feishu.cn/base/*
@@ -29,6 +29,11 @@
   const STORAGE_KEY = 'fvc:config';
   const LOG_KEY = 'fvc:log';
   const RESULT_KEY = 'fvc:result';
+  const VERSION = '0.2.2';
+
+  // 注入标记：用来在控制台快速确认脚本是否在本页生效
+  document.documentElement.setAttribute('data-fvc', VERSION);
+  console.log(`[FVC] 脚本已注入 v${VERSION}，地址：${location.href}`);
 
   const DEFAULTS = {
     name: '',
@@ -37,8 +42,8 @@
     maxSeconds: 12,        // range 模式的上限
     topN: 10,
     maxClaims: 10,
-    colAttachment: 3,      // 1-based，视频附件列
-    colAnnotator: 5,       // 1-based，标注者列
+    colAttachment: 2,      // 1-based，视频附件列
+    colAnnotator: 4,       // 1-based，标注员列
     colLabel: 1,           // 1-based，任务标识列
     dryRun: true,
     delayMin: 700,
