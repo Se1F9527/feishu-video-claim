@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         飞书多维表格 · 视频任务认领助手
 // @namespace    https://github.com/Se1F9527/feishu-video-claim
-// @version      0.3.1
+// @version      0.3.2
 // @description  从飞书多维表格自身的数据请求里取出记录与附件地址，在本地测出视频时长并排序，输出「最省力的 N 条」清单。只读，不改表格。
 // @author       Se1F9527
 // @match        https://*.feishu.cn/base/*
@@ -30,7 +30,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '0.3.1';
+  const VERSION = '0.3.2';
   const RESULT_KEY = 'fvc:result:v3';
 
   const MAX_PAYLOADS = 30;
@@ -99,7 +99,13 @@
         .then((response) => {
           try {
             const url = typeof args[0] === 'string' ? args[0] : args[0] && args[0].url;
-            noteRequest({ kind: 'fetch', url: String(url), status: response.status });
+            let type = '';
+            try {
+              type = (response.headers.get('content-type') || '').split(';')[0];
+            } catch (err) {
+              type = '';
+            }
+            noteRequest({ kind: 'fetch', url: String(url), status: response.status, type });
             response
               .clone()
               .text()
@@ -410,10 +416,15 @@
         log('== 诊断 ==');
         log(`捕获响应 ${payloads.length} 个，记录 ${records.length} 条`);
         log(`记录到的请求 ${requestLog.length} 个：`);
-        requestLog.slice(-10).forEach((entry) => {
-          const url = entry.url.replace(/^https?:\/\/[^/]+/, '').slice(0, 58);
-          log(`  [${entry.kind}|${entry.status}] ${url}`);
-        });
+        const httpCalls = requestLog.filter((entry) => entry.kind === 'fetch');
+        const wsCalls = requestLog.length - httpCalls.length;
+        log(`HTTP ${httpCalls.length} 个｜WS ${wsCalls} 个`);
+        if (httpCalls.length) {
+          httpCalls.slice(-28).forEach((entry) => {
+            const url = entry.url.replace(/^https?:\/\/[^/]+/, '').slice(0, 52);
+            log(`  [${entry.status}|${(entry.type || '?').slice(0, 18)}] ${url}`);
+          });
+        }
         if (!requestLog.length) {
           log('一个请求都没看到：数据可能来自本地缓存，或脚本注入晚于页面加载。');
           log('请点表格工具栏的刷新按钮，或切换一次视图，再点「读取记录」。');
