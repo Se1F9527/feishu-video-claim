@@ -232,6 +232,12 @@ class ApplyClaimsTests(unittest.TestCase):
         self.assertEqual(result["failed"][0]["kind"], "conflict")
         self.assertEqual(result["failed"][0]["current"], "同事")
 
+    def test_written_list_on_success(self):
+        # 写入成功时要把成功的行单独列出，便于与“没写进去”对照
+        result, _ = self.run_apply([{"r1": {}}, {"r1": {"标注员": [{"id": "ou_me"}]}}])
+        self.assertEqual(result["ok"], 1)
+        self.assertEqual([row["record_id"] for row in result["written"]], ["r1"])
+
     def test_occupied_before_write_is_skipped(self):
         # 写前就已被别人填了 → 跳过，且不发写入请求
         result, updater = self.run_apply([{"r1": {"标注员": [{"id": "ou_other"}]}}])

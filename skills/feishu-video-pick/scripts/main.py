@@ -443,7 +443,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
             ok = [c for c in ok if c["duration"] <= max_seconds]
         say(
             f"{condition_text}：有视频 {len(candidates)} 条（无附件 {len(empty_rows)} 条），"
-            f"{limit_text}可排序 {len(ok)} 条"
+            f"{limit_text} 可排序 {len(ok)} 条"
         )
 
         if not ok:
@@ -480,10 +480,23 @@ def cmd_claim(args: argparse.Namespace) -> int:
             f"（已被占用 {len(occupied)}、读不到 {len(unreadable)}）｜"
             f"失败 {len(result['failed'])} 条（撞车 {len(conflicts)}、其他 {len(others)}）"
         )
-        for row in result["skipped"]:
-            say(f"  跳过 {row['label']}：{row['reason']}")
-        for row in result["failed"]:
-            say(f"  失败 {row['label']}：{row['reason']}")
+        if result["written"]:
+            say("")
+            say(f"== 已写入（{result['ok']} 条）==")
+            for row in result["written"]:
+                say(f"  {row['label']}：{row['duration']}s")
+        if result["skipped"] or result["failed"]:
+            say("")
+            say("== 没写进去 ==")
+            for row in result["skipped"]:
+                say(f"  {row['label']}：{row['reason']}")
+            for row in result["failed"]:
+                say(f"  {row['label']}：{row['reason']}")
+            # 明确“不补位”，避免用户以为还会凑够条数
+            say(
+                f"  本次实际写入 {result['ok']} 条（原计划 {len(chosen)} 条），"
+                "没有自动换人补位；想换别的条目就重新跑 durations / claim。"
+            )
 
         # 撞车是被动发现的重要信息，单独提示，避免淹没在“失败”里
         if conflicts:
@@ -497,7 +510,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
             )
         if occupied:
             say("")
-            say(f"  另有 {len(occupied)} 条在写入前已被别人先认领，已自动跳过。")
+            say(f"  提示：{len(occupied)} 条是被别人先认领（写前复核就发现），不是写入失败。")
         say(f"日志：{result['log']}")
 
         if not args.watch:
@@ -588,6 +601,7 @@ def apply_claims(cfg: dict, chosen: list[dict], open_id: str, any_state: bool = 
                 )
             return {
                 "ok": 0,
+                "written": [],
                 "skipped": skipped,
                 "failed": failed,
                 "log": config.ensure_dirs()["logs"] / f"claim_{today()}.log",
@@ -595,6 +609,7 @@ def apply_claims(cfg: dict, chosen: list[dict], open_id: str, any_state: bool = 
 
     # 多维表格的更新是异步生效的，立即回读会拿到旧值，这里轮询确认
     verified: dict[str, dict] = {}
+    written: list[dict] = []
     pending = list(updates)
     for attempt in range(6):
         if not pending:
@@ -626,6 +641,7 @@ def apply_claims(cfg: dict, chosen: list[dict], open_id: str, any_state: bool = 
         }
         if open_id in actual_ids:
             ok_count += 1
+            written.append(row)
             log_event(
                 {
                     "ts": now_iso(),
@@ -661,6 +677,7 @@ def apply_claims(cfg: dict, chosen: list[dict], open_id: str, any_state: bool = 
 
     return {
         "ok": ok_count,
+        "written": written,
         "skipped": skipped,
         "failed": failed,
         "log": config.ensure_dirs()["logs"] / f"claim_{today()}.log",
