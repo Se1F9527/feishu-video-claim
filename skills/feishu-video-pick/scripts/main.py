@@ -716,7 +716,14 @@ def cmd_rollback(args: argparse.Namespace) -> int:
             entries.append(entry)
 
     if not entries:
-        say(f"{path} 里没有认领记录，无需撤回。")
+        say(f"{path.name} 里没有认领记录，无需撤回。")
+        others = [
+            item.name
+            for item in sorted(config.ensure_dirs()["logs"].glob("claim_*.log"))
+            if item != path
+        ]
+        if others:
+            say(f"其它日志：{', '.join(others)}（用 --log 指定日期后重跑）")
         return 0
 
     field = cfg["field_annotator"]
@@ -805,6 +812,8 @@ def measure_items(
                 seconds, how = future.result()
             except (media.TokenMissing, media.MediaError) as exc:
                 seconds, how = None, str(exc)
+            except Exception as exc:  # noqa: BLE001 单条异常不应中断整批
+                seconds, how = None, f"{type(exc).__name__}: {exc}"[:120]
             item["duration"] = seconds
             item["how"] = how
             # 失败不落缓存：网络抖动、限流都可能在下次恢复正常
@@ -981,10 +990,16 @@ def cmd_durations(args: argparse.Namespace) -> int:
     if empty_rows:
         say(f"另有 {len(empty_rows)} 条没有附件，未计入")
     if missing:
-        reasons = Counter(item["how"] or "未知原因" for item in missing)
-        say(f"未测出 {len(missing)} 条：")
-        for reason, num in reasons.most_common(5):
-            say(f"  {num} 条｜{reason[:80]}")
+        # 「未测」是被 --limit 主动跳过的，不算失败，分开报免得误解
+        unmeasured = [item for item in missing if (item["how"] or "").startswith("未测（")]
+        failures = [item for item in missing if item not in unmeasured]
+        if failures:
+            reasons = Counter(item["how"] or "未知原因" for item in failures)
+            say(f"未测出 {len(failures)} 条：")
+            for reason, num in reasons.most_common(5):
+                say(f"  {num} 条｜{reason[:80]}")
+        if unmeasured:
+            say(f"另有 {len(unmeasured)} 条未测（受 --limit 限制，只测体积最小的那几条）")
 
     if max_seconds is not None:
         chosen = [i for i in ok if i["duration"] <= max_seconds]

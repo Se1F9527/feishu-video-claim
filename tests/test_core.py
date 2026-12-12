@@ -101,12 +101,15 @@ class ListRecordsTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertEqual(len(fake.calls), 1)
 
-    def test_short_page_beats_stale_manifest(self):
-        # 清单说还有，但本页没取满：以条数为准，避免多发一次请求
-        fake = FakeCli(pages=[[rec("r1")]], manifest=lambda i: {"has_more": True})
+    def test_manifest_more_wins_over_short_page(self):
+        # 服务端按自己的上限截断（本页没取满）但清单说还有下一页：以清单为准，不能漏记录
+        fake = FakeCli(
+            pages=[[rec("r1")], [rec("r2")]],
+            manifest=lambda i: {"has_more": i == 0, "next_offset": 1},
+        )
         rows = self.run_list(fake, limit=3)
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual([r["record_id"] for r in rows], ["r1", "r2"])
+        self.assertEqual(fake.offsets(), ["0", "1"])
 
     def test_repeated_page_stops_instead_of_looping(self):
         # 清单不可读、且接口对任何 offset 都返回同一页：必须尽快停下，不能重复收集
@@ -328,6 +331,12 @@ class MvhdParseTests(unittest.TestCase):
         blob += struct.pack(">I", 1000) + struct.pack(">I", 5000)
         blob += b"mvhd" + bytes([0, 0, 0, 0]) + b"\x00" * 8 + struct.pack(">I", 1000) + struct.pack(">I", 5000)
         self.assertEqual(media.parse_mvhd(blob), (1000, 5000))
+
+    def test_implausible_duration_is_skipped(self):
+        # mdat 里偶然出现的 "mvhd" 会算出荒谬时长，应继续往后找真正的 mvhd
+        garbage = b"mvhd" + bytes([0, 0, 0, 0]) + b"\x00" * 8 + struct.pack(">I", 1) + struct.pack(">I", 0xFFFFFFF0)
+        real = b"mvhd" + bytes([0, 0, 0, 0]) + b"\x00" * 8 + struct.pack(">I", 1000) + struct.pack(">I", 5000)
+        self.assertEqual(media.parse_mvhd(garbage + real), (1000, 5000))
 
     def test_missing_token_is_explicit(self):
         with mock.patch.dict("os.environ", {"LARKSUITE_CLI_USER_ACCESS_TOKEN": ""}):

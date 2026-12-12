@@ -4,7 +4,7 @@ display_name: 飞书视频附件挑选
 description: "飞书多维表格视频附件挑选助手——筛出标注为空的记录、用 HTTP Range 只读元数据测出视频时长（不下载视频）、按时长排序，并按指定条数把本人写入「标注员」人员字段。当用户提到飞书多维表格、视频附件、挑选短视频任务、认领任务、按时长排序时使用。"
 license: MIT
 metadata:
-  version: 0.7.5
+  version: 0.7.6
 ---
 
 # 飞书视频附件挑选
@@ -207,6 +207,7 @@ PowerShell 下路径要加引号。五个动作：`init`、`probe`、`durations`
 - **大量"时长未知"**：附件可能不是 mp4/mov，或 `moov` 超出尾 512KB 范围（脚本会扩大到 2MB）；
   结果末尾会按原因归类（HTTP 错误 / 未找到 mvhd / 缺少访问令牌 / 服务端忽略 Range）。
   这些记录不会进缓存，下次运行会重新尝试。
+  用了 `--limit` 时，被跳过的条目单独显示为「另有 N 条未测（受 --limit 限制）」，那不是失败。
 - **Lark 国际版报 404 / 401**：媒体域名要用 `init --host https://open.larksuite.com`（或设环境变量
   `FEISHU_VIDEO_PICK_HOST`）。
 - **抓不到时长且报令牌缺失**：`LARKSUITE_CLI_USER_ACCESS_TOKEN` 没注入。在 Trae 里启用并授权

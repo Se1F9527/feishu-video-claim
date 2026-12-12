@@ -27,7 +27,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "claim_name": "",
     "open_id": "",
     "media_host": "",
-    "min_seconds": 0,
     "max_seconds": 60,
     "max_claims_per_run": 10,
 }

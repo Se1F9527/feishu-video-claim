@@ -295,9 +295,10 @@ def list_records(
             page = _read_ndjson(_resolve_output(work_dir, stdout, out_name))
             fresh = [row for row in page if row["record_id"] not in seen]
 
-            # 一页没取满就一定到底了；取满时以清单为准，清单不可读则按「还有下一页」处理
+            # 一页没取满不一定到底：服务端可能按自己的上限截断但仍有下一页，
+            # 所以只要清单能读到 has_more 就以它为准
             more = len(page) >= page_size
-            flag = _manifest_has_more(stdout) if more else None
+            flag = _manifest_has_more(stdout)
             has_more = more if flag is None else flag
             # 没有新记录说明接口没按 offset 翻页，再问也是同一页，立即停
             if not fresh:

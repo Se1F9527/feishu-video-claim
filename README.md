@@ -210,7 +210,6 @@ python $SKILL init --host https://open.larksuite.com   # Lark 国际版媒体域
   "claim_name": "你的名字",
   "open_id": "",
   "media_host": "",
-  "min_seconds": 0,
   "max_seconds": 60,
   "max_claims_per_run": 10
 }

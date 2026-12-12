@@ -17,6 +17,7 @@ mp4 的时长写在 ``moov.mvhd`` 里，一共只有两个整数：``timescale``
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import struct
@@ -28,6 +29,9 @@ DEFAULT_HOST = "https://open.feishu.cn"
 HEAD_BYTES = 128 * 1024
 TAIL_SPANS = (512 * 1024, 2 * 1024 * 1024)
 TIMEOUT = 120
+# 合理的视频时长区间（秒）：用来排除 mdat 里偶然出现的 "mvhd" 字样
+MIN_PLAUSIBLE = 0.1
+MAX_PLAUSIBLE = 24 * 3600
 
 
 class TokenMissing(RuntimeError):
@@ -85,7 +89,8 @@ def partial_read(
             return response.read()
     except urllib.error.HTTPError as exc:
         raise MediaError(f"HTTP {exc.code}（{file_token}）") from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+        # 连接被重置、读到一半断开等都可能发生，统一转成 MediaError 便于单条失败不影响整批
         raise MediaError(f"请求失败：{exc}") from exc
 
 
@@ -113,7 +118,10 @@ def parse_mvhd(buffer: bytes) -> tuple[int, int] | None:
         except struct.error:
             return None
         if timescale > 0 and duration not in (0, 0xFFFFFFFF):
-            return timescale, duration
+            seconds = duration / timescale
+            # 只在合理区间内采信，避免把 mdat 里的随机字节当成 mvhd
+            if MIN_PLAUSIBLE <= seconds <= MAX_PLAUSIBLE:
+                return timescale, duration
         position = index + 4
 
 
