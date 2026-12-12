@@ -451,6 +451,16 @@ def cmd_claim(args: argparse.Namespace) -> int:
                 say(f"本轮没有可写入的记录，{args.watch} 秒后再看（Ctrl+C 停止）…")
                 time.sleep(args.watch)
                 continue
+            # 有候选但被时长上限卡掉时要说清原因，否则“可排序 0 条”很费解
+            over = [
+                c for c in candidates if c["duration"] is not None and max_seconds and c["duration"] > max_seconds
+            ]
+            if over:
+                shortest = min(c["duration"] for c in over)
+                say(
+                    f"提示：{len(over)} 条都超过 {max_seconds:g}s（最短 {shortest}s），"
+                    "可用 --max 0 取消上限，或 --max <更大值> 放宽。"
+                )
             say("没有可写入的记录。先跑 durations 看看分布。")
             return 0
 

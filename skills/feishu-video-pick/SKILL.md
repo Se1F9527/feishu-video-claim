@@ -4,7 +4,7 @@ display_name: 飞书视频附件挑选
 description: "飞书多维表格视频附件挑选助手——筛出标注为空的记录、用 HTTP Range 只读元数据测出视频时长（不下载视频）、按时长排序，并按指定条数把本人写入「标注员」人员字段。当用户提到飞书多维表格、视频附件、挑选短视频任务、认领任务、按时长排序时使用。"
 license: MIT
 metadata:
-  version: 0.7.6
+  version: 0.7.7
 ---
 
 # 飞书视频附件挑选
@@ -202,6 +202,7 @@ PowerShell 下路径要加引号。五个动作：`init`、`probe`、`durations`
 ## 常见问题
 
 - **一条都没命中**：先跑 `durations` 看真实时长分布，再用 `--max` 放宽或提高 `--count`。
+  若输出「N 条都超过 Xs」，是配置里的 `max_seconds` 在生效，用 `--max 0` 取消上限。
 - **`claim` 比以前少了很多条**：多半是配置里 `max_seconds` 在生效（默认 60，`init --max` 设置过会保留）。
   用 `claim --max 0` 或 `init --max 0` 取消上限。
 - **大量"时长未知"**：附件可能不是 mp4/mov，或 `moov` 超出尾 512KB 范围（脚本会扩大到 2MB）；
