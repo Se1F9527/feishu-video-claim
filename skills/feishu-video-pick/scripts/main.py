@@ -192,8 +192,12 @@ def positive_problem(label: str, value: int | None) -> str | None:
 
 
 def max_seconds_problem(value: float | None) -> str | None:
-    """--max 只允许 >= 0；负数报错，不要静默当成「不限」。"""
-    if value is not None and value < 0:
+    """--max 只允许 >= 0 的有限数；负数、nan、inf 都报错，不要静默放行。"""
+    if value is None:
+        return None
+    if value != value or value in (float("inf"), float("-inf")):
+        return f"--max 不是有效数字，你给的是 {value!r}（0 表示不限）"
+    if value < 0:
         return f"--max 不能为负，你给的是 {value:g}（0 表示不限）"
     return None
 
@@ -480,7 +484,10 @@ def cmd_probe(args: argparse.Namespace) -> int:
     if state["name"]:
         say(f"当前用户姓名：{state['name']}")
     if state["changed"]:
-        say("  配置里的 open_id 与当前账号不一致，已刷新保存（换了账号时以此为准）。")
+        if state["cached"]:
+            say("  配置里的 open_id 与当前账号不一致，已刷新保存（换了账号时以此为准）。")
+        else:
+            say("  首次记录当前账号的 open_id，已保存。")
     elif state["cached"] and state["open_id"]:
         say("  与配置里缓存的 open_id 一致。")
     name_note = claim_name_note(cfg, state["name"])
@@ -599,12 +606,18 @@ def cmd_claim(args: argparse.Namespace) -> int:
         unreadable = [row for row in result["skipped"] if row.get("kind") != "occupied"]
         conflicts = [row for row in result["failed"] if row.get("kind") == "conflict"]
         unconfirmed = [row for row in result["failed"] if row.get("kind") == "unconfirmed"]
-        others = [row for row in result["failed"] if row.get("kind") != "conflict"]
+        # 未确认单独成块，不再混进「其他失败」，避免同一行被列两次
+        others = [
+            row
+            for row in result["failed"]
+            if row.get("kind") not in ("conflict", "unconfirmed")
+        ]
+        tail = f"、未确认 {len(unconfirmed)}" if unconfirmed else ""
         say("")
         say(
             f"成功 {result['ok']} 条｜跳过 {len(result['skipped'])} 条"
             f"（已被占用 {len(occupied)}、读不到 {len(unreadable)}）｜"
-            f"失败 {len(result['failed'])} 条（撞车 {len(conflicts)}、其他 {len(others)}）"
+            f"失败 {len(result['failed'])} 条（撞车 {len(conflicts)}、其他 {len(others)}{tail}）"
         )
         if result["written"]:
             say("")
@@ -618,7 +631,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
             say("== 没写进去 ==")
             for row in result["skipped"]:
                 say(f"  {row['label']}：{row['reason']}")
-            for row in result["failed"]:
+            for row in others:
                 say(f"  {row['label']}：{row['reason']}")
             # 明确“不补位”，避免用户以为还会凑够条数
             say(
@@ -866,12 +879,19 @@ def cmd_rollback(args: argparse.Namespace) -> int:
             entries.append(entry)
 
     wanted = [str(item).strip() for item in (args.records or []) if str(item).strip()]
+    missing: list[str] = []
+    # 有请求的 record_id 不在日志里时，能撤的继续撤，但最终要返回非 0 提醒核对
+    exit_code = 0
     if wanted:
         known = {entry["record_id"] for entry in entries}
         missing = [record_id for record_id in dict.fromkeys(wanted) if record_id not in known]
         entries = [entry for entry in entries if entry["record_id"] in set(wanted)]
         if missing:
-            say(f"日志 {path.name} 里没有这些记录：{', '.join(missing)}")
+            exit_code = 1
+            say(
+                f"日志 {path.name} 里没有这些记录：{', '.join(missing)}"
+                "（已跳过，其余继续处理）"
+            )
         say(f"已按 --record 收窄到 {len(entries)} 条。")
 
     if not entries:
@@ -919,7 +939,7 @@ def cmd_rollback(args: argparse.Namespace) -> int:
 
     if not updates:
         say("没有可撤回的记录。")
-        return 0
+        return exit_code
 
     say(f"可撤回：{len(updates)} 条")
     entry_by_id = {entry["record_id"]: entry for entry in entries}
@@ -930,18 +950,24 @@ def cmd_rollback(args: argparse.Namespace) -> int:
         say(f"  {entry.get('label') or record_id}｜{record_id}{tail}")
     if not args.yes:
         say("预演结束：加 --yes 执行撤回。")
-        return 0
+        return exit_code
 
     lark.update_records(cfg["base_token"], cfg["table_id"], updates)
 
-    # 撤回也要回读确认：更新是异步生效的，没读回空就不能说「已撤回」
+    # 撤回也要回读确认：更新是异步生效的，没读回空就不能说「已撤回」。
+    # 回读本身失败时不能说撤回失败——请求已经发出去了，只是确认不了。
     pending = list(updates)
+    verify_error = ""
     for attempt in range(6):
         if not pending:
             break
         if attempt:
             time.sleep(2.5)
-        page = lark.get_records(cfg["base_token"], cfg["table_id"], pending, [field])
+        try:
+            page = lark.get_records(cfg["base_token"], cfg["table_id"], pending, [field])
+        except lark.LarkError as exc:
+            verify_error = lark.brief_error(exc)
+            break
         for record_id in list(pending):
             # 必须确认读到了这一行，才敢判定它已清空
             if record_id in page and is_blank(page[record_id].get(field)):
@@ -971,17 +997,29 @@ def cmd_rollback(args: argparse.Namespace) -> int:
                 "record_id": record_id,
                 "name": name,
                 "verified": False,
-                "reason": "回读仍不是空，是否生效未确认",
+                "reason": (
+                    f"回读确认失败：{verify_error}"
+                    if verify_error
+                    else "回读仍不是空，是否生效未确认"
+                ),
             }
         )
 
     say(f"已撤回 {len(cleared)} 条。")
-    if doubtful:
+    if verify_error:
+        say(
+            f"撤回请求已发出（{len(updates)} 条），但回读确认失败：{verify_error}"
+        )
+        say(f"其中 {len(doubtful)} 条状态未确认，请稍候到表里核对：")
+        for record_id in doubtful:
+            say(f"  {labels.get(record_id, record_id)}｜{record_id}")
+        say("  已记入日志（verified=false），确认后再决定是否重跑 rollback。")
+    elif doubtful:
         say(f"有 {len(doubtful)} 条回读仍不是空，可能还没生效：")
         for record_id in doubtful:
             say(f"  {labels.get(record_id, record_id)}｜{record_id}")
         say("  请稍候到表里核对，确认后再决定是否重跑 rollback（日志里 verified=false）。")
-    return 0
+    return exit_code
 
 
 def measure_items(

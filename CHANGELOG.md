@@ -6,7 +6,8 @@
 
 - **单轮写入条数是硬上限**：`claim` 实际写入 `min(--count, max_claims_per_run)`，
   此前 `--count` 可以绕过配置上限；被截断时会先提示再按上限执行。`--max` / `--count` 传负值现在直接报错，
-  不再静默当成「不限」（只有 `--max 0` 表示不限）。
+  不再静默当成「不限」（只有 `--max 0` 表示不限）；`--max` 同时拒绝 `nan` / `inf`，与配置层口径一致，
+  `init --max inf` 也不会再把 Infinity 写进 `config.json`。
 - **`open_id` 可信度**：`resolve_open_id` 每次都和 `current_user()` 比对，不一致就刷新配置并提示
   （换账号后不会再把旧 `open_id` 写进表）；`probe` 同步打印当前账号的 `open_id` 与姓名，
   `claim_name` 与真实姓名不一致时给提示性校验，不阻断。
@@ -26,10 +27,25 @@
   SKILL / README 记录 `FEISHU_VIDEO_CLAIM_HOME`；README 补「probe 输出什么」（字段名｜类型｜field_id）
   并明确「probe 只验证读权限，写权限要到 `claim --yes` 才暴露」；`claim` 结果汇报格式同步新增未确认块。
 
+### 回归修复（测试工程师反馈）
+
+- **`rollback` 回读异常不再整条失败**：撤回后回读循环里的 `lark.get_records` 捕获 `LarkError`，
+  已发出的回撤记为「未确认」（`verified=false` 并写 rollback 日志），提示「撤回请求已发出、确认失败」，
+  不再向外抛「调用飞书接口失败」也不留日志。
+- **`claim` 汇总不再重复列示**：`others` 剔除 `unconfirmed`，「没写进去」不再重复列出未确认的行，
+  总览的「其他」也不含未确认（有未确认时括号里多一项「未确认 N」），SKILL / README 输出样例同步。
+- **`probe` 文案区分首次记录与换账号**：缓存为空时显示「首次记录当前账号的 open_id，已保存」，
+  只有缓存值与当前账号不同才提示「不一致，已刷新」。
+- **`--max` 拒绝 `nan` / `inf`**：与配置层 `normalize` 口径一致，避免 `init --max inf` 写出非标准 Infinity。
+- **`rollback --record` 缺失项返回非 0**：能撤的照常撤回，但只要有请求的 `record_id` 不在日志里，
+  就明确列出缺失项并以非 0 退出。
+- **测试补齐**：并入测试工程师的 6 个边界用例（回读一直为空记为未生效、回读报错仍报未确认、
+  回读仍非空为未确认、`--count` 在调用前截断、接口失败回退缓存、只回 id 的他人值不被当成空）。
+
 ### 测试
 
 - 新增配置类型转换 / 损坏配置 / 原子写、统一判空口径、条数上限、`open_id` 比对、
-  批量写失败回读、`rollback --record` 等单测（37 → 61 个）。
+  批量写失败回读、`rollback --record` 等单测（37 → 68 个）。
 
 ## 0.7.7
 

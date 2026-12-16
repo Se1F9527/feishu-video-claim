@@ -308,6 +308,16 @@ class IdentityTests(unittest.TestCase):
         self.assertIsNone(main.claim_name_note({"claim_name": "李四"}, "李四"))
         self.assertIsNone(main.claim_name_note({"claim_name": ""}, "李四"))
 
+    def test_lark_failure_falls_back_to_cached(self):
+        # 接口临时取不到账号时沿用配置里的 open_id，不能因此让 claim 直接失败
+        out = io.StringIO()
+        with mock.patch.object(
+            lark, "current_user", side_effect=lark.LarkError("boom")
+        ), mock.patch("sys.stdout", out):
+            open_id = main.resolve_open_id({"open_id": "ou_cached"})
+        self.assertEqual(open_id, "ou_cached")
+        self.assertIn("沿用", out.getvalue())
+
 
 class InitValidationTests(unittest.TestCase):
     FIELDS = [
@@ -386,6 +396,21 @@ class ApplyClaimsTests(unittest.TestCase):
         result, updater = self.run_apply([{"r1": {"标注员": [{"id": "ou_other"}]}}])
         self.assertEqual(result["skipped"][0]["kind"], "occupied")
         updater.assert_not_called()
+
+    def test_not_effective_when_readback_stays_empty(self):
+        # 写入成功但回读一直为空（异步没生效或写入被拒）→ not_effective，不是成功
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            config, "APP_DIR", Path(tmp)
+        ), mock.patch.object(
+            lark, "get_records", return_value={"r1": {}}
+        ), mock.patch.object(
+            lark, "update_records", return_value=None
+        ), mock.patch.object(
+            main.time, "sleep"
+        ):
+            result = main.apply_claims(self.CFG, self.ROW, "ou_me")
+        self.assertEqual(result["ok"], 0)
+        self.assertEqual(result["failed"][0]["kind"], "not_effective")
 
 
 class WriteFailureTests(unittest.TestCase):
@@ -521,6 +546,142 @@ class RollbackTests(unittest.TestCase):
         updater.assert_called_once()
         self.assertEqual([entry["record_id"] for entry in rollbacks], ["r1"])
         self.assertTrue(rollbacks[0]["verified"])
+
+    def run_rollback_yes(self, reads):
+        """用 --yes 跑一次单条撤回，返回 (code, 输出, rollback 日志列表)。"""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "config.json").write_text(
+            json.dumps(
+                {
+                    "base_token": "b",
+                    "table_id": "t",
+                    "field_annotator": "标注员",
+                    "claim_name": "我",
+                }
+            ),
+            encoding="utf-8",
+        )
+        log = root / "claim_20260101.log"
+        log.write_text(
+            '{"action": "claim", "record_id": "r1", "label": "任务1", "duration": 3.0}\n',
+            encoding="utf-8",
+        )
+        args = main.build_parser().parse_args(["rollback", "--log", str(log), "--yes"])
+        out = io.StringIO()
+        with mock.patch.object(config, "APP_DIR", root), mock.patch.object(
+            lark, "current_user", return_value={"open_id": "ou_me", "name": "我"}
+        ), mock.patch.object(
+            lark, "get_records", side_effect=reads
+        ), mock.patch.object(
+            lark, "update_records", return_value=None
+        ), mock.patch.object(
+            main.time, "sleep"
+        ), mock.patch("sys.stdout", out):
+            code = main.cmd_rollback(args)
+        rollbacks = []
+        for item in (root / "data" / "logs").glob("claim_*.log"):
+            for line in item.read_text(encoding="utf-8").splitlines():
+                entry = json.loads(line)
+                if entry.get("action") == "rollback":
+                    rollbacks.append(entry)
+        return code, out.getvalue(), rollbacks
+
+    def test_readback_failure_still_reports_unconfirmed(self):
+        # 撤回请求已发出、回读却报错：不能整条报「调用飞书接口失败」，要记未确认并写日志
+        def fake_get(*_args, **_kwargs):
+            if not fake_get.first:
+                fake_get.first = True
+                return {"r1": {"标注员": [{"id": "ou_me"}]}}
+            raise lark.LarkError("读取超时")
+
+        fake_get.first = False
+        code, text, rollbacks = self.run_rollback_yes(fake_get)
+        self.assertEqual(code, 0)
+        self.assertIn("撤回请求已发出", text)
+        self.assertIn("确认失败", text)
+        self.assertEqual(len(rollbacks), 1)
+        self.assertFalse(rollbacks[0]["verified"])
+        self.assertIn("回读确认失败", rollbacks[0]["reason"])
+
+    def test_unconfirmed_when_readback_not_empty(self):
+        # 回读一直不是空（还没生效）：保留在未确认里，日志 verified=false
+        def fake_get(*_args, **_kwargs):
+            if not fake_get.first:
+                fake_get.first = True
+                return {"r1": {"标注员": [{"id": "ou_me"}]}}
+            return {"r1": {"标注员": [{"id": "ou_other", "name": "同事"}]}}
+
+        fake_get.first = False
+        code, text, rollbacks = self.run_rollback_yes(fake_get)
+        self.assertEqual(code, 0)
+        self.assertIn("回读仍不是空", text)
+        self.assertEqual(len(rollbacks), 1)
+        self.assertFalse(rollbacks[0]["verified"])
+
+    def test_keeps_id_only_other_person(self):
+        # 人员字段只回 id（cell_text 为空）也要认出不是本人，不能当成空去撤回
+        code, reader, text = self.run_rollback(
+            records={
+                "r1": {"标注员": [{"id": "ou_other"}]},
+                "r2": {"标注员": [{"id": "ou_other"}]},
+            }
+        )
+        self.assertEqual(code, 0)
+        reader.assert_called_once()
+        self.assertIn("保留", text)
+        self.assertIn("不是你的账号", text)
+
+
+class ClaimCapTests(unittest.TestCase):
+    """--count 超过 max_claims_per_run 时，必须在调用 apply_claims 前就截断。"""
+
+    CFG = {
+        "base_token": "b",
+        "table_id": "t",
+        "field_video": "视频附件",
+        "field_annotator": "标注员",
+        "field_time": "标注时间",
+        "field_status": "标注状态",
+        "claim_name": "我",
+        "max_claims_per_run": 3,
+        "max_seconds": 0,
+    }
+
+    def test_count_is_capped_before_apply(self):
+        candidates = [
+            {
+                "record_id": f"r{index}",
+                "label": f"L{index}",
+                "duration": float(index),
+                "size_mb": 1.0,
+            }
+            for index in range(1, 6)
+        ]
+        applied = {}
+
+        def fake_apply(cfg, chosen, open_id, any_state=False):
+            applied["ids"] = [row["record_id"] for row in chosen]
+            return {
+                "ok": 0,
+                "written": [],
+                "skipped": [],
+                "failed": [],
+                "log": Path("/tmp/claim.log"),
+            }
+
+        args = main.build_parser().parse_args(["claim", "--count", "10", "--yes"])
+        with mock.patch.object(config, "load", return_value=dict(self.CFG)), mock.patch.object(
+            main, "load_candidates", return_value=(candidates, [])
+        ), mock.patch.object(
+            main, "resolve_open_id", return_value="ou_me"
+        ), mock.patch.object(
+            main, "apply_claims", side_effect=fake_apply
+        ), mock.patch("sys.stdout", io.StringIO()):
+            code = main.cmd_claim(args)
+        self.assertEqual(code, 0)
+        self.assertEqual(applied["ids"], ["r1", "r2", "r3"])
 
 
 class CandidateFilterTests(unittest.TestCase):
