@@ -626,7 +626,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
                 say(f"  {row['label']}：{row['duration']}s")
             if result.get("batch_error"):
                 say("  说明：批量写入接口报错，以上是事后回读确认已写入的条目。")
-        if result["skipped"] or result["failed"]:
+        if result["skipped"] or others:
             say("")
             say("== 没写进去 ==")
             for row in result["skipped"]:

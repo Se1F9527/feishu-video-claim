@@ -165,6 +165,12 @@ class ArgumentGuardTests(unittest.TestCase):
         self.assertIsNone(main.max_seconds_problem(None))
         self.assertIn("不能为负", main.max_seconds_problem(-1) or "")
 
+    def test_nan_and_inf_are_rejected(self):
+        # argparse 的 float 会放过 nan/inf，写进配置就变成非标准 Infinity
+        for value in (float("nan"), float("inf"), float("-inf")):
+            self.assertIsNotNone(main.max_seconds_problem(value), value)
+        self.assertIn("不是有效数字", main.max_seconds_problem(float("inf")) or "")
+
     def test_claim_count_is_capped_by_config(self):
         cfg = {"max_claims_per_run": 3}
         self.assertEqual(main.effective_claim_count(cfg, 10), (3, True))
@@ -319,6 +325,66 @@ class IdentityTests(unittest.TestCase):
         self.assertIn("沿用", out.getvalue())
 
 
+class ProbeIdentityTests(unittest.TestCase):
+    """probe 要区分「首次记录 open_id」和「换了账号」。"""
+
+    CFG = {
+        "base_token": "b",
+        "table_id": "t",
+        "field_video": "视频附件",
+        "field_annotator": "标注员",
+        "field_time": "标注时间",
+        "field_status": "标注状态",
+        "field_id": "文本",
+        "claim_name": "我",
+        "open_id": "",
+        "media_host": "",
+        "max_seconds": 60,
+        "max_claims_per_run": 10,
+    }
+    FIELDS = [
+        {"field_name": "视频附件", "type": 17},
+        {"field_name": "标注员", "type": 11},
+        {"field_name": "标注时间", "type": 5},
+        {"field_name": "标注状态", "type": 3},
+        {"field_name": "文本", "type": 1},
+    ]
+
+    def run_probe(self, cached_open_id):
+        cfg = dict(self.CFG, open_id=cached_open_id)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out = io.StringIO()
+        args = main.build_parser().parse_args(["probe"])
+        with mock.patch.object(config, "APP_DIR", Path(tmp.name)), mock.patch.object(
+            config, "load", return_value=cfg
+        ), mock.patch.object(
+            main.shutil, "which", return_value="/usr/bin/lark-cli"
+        ), mock.patch.object(
+            lark, "auth_status", return_value={"ok": True}
+        ), mock.patch.object(
+            lark, "list_fields", return_value=self.FIELDS
+        ), mock.patch.object(
+            lark, "list_records", return_value=[]
+        ), mock.patch.object(
+            lark, "current_user", return_value={"open_id": "ou_me", "name": "我"}
+        ), mock.patch("sys.stdout", out):
+            code = main.cmd_probe(args)
+        return code, out.getvalue()
+
+    def test_first_record_message(self):
+        code, text = self.run_probe("")
+        self.assertEqual(code, 0)
+        self.assertIn("首次记录", text)
+        self.assertNotIn("不一致", text)
+
+    def test_account_switch_message(self):
+        code, text = self.run_probe("ou_old")
+        self.assertEqual(code, 0)
+        self.assertIn("不一致", text)
+        self.assertNotIn("首次记录", text)
+
+
 class InitValidationTests(unittest.TestCase):
     FIELDS = [
         {"field_name": "视频附件", "type": 17},
@@ -446,6 +512,30 @@ class WriteFailureTests(unittest.TestCase):
         self.assertEqual(len(result["failed"]), 2)
         self.assertTrue(all(row["kind"] == "unconfirmed" for row in result["failed"]))
 
+    def test_apply_batch_error_readback_failure_unconfirmed(self):
+        # 批量写入报错 + 回读也报错：不能向外抛，全部记为未确认
+        def fake_get(*_args, **_kwargs):
+            if not fake_get.first:
+                fake_get.first = True
+                return {"r1": {}, "r2": {}}
+            raise lark.LarkError("读取超时")
+
+        fake_get.first = False
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            config, "APP_DIR", Path(tmp)
+        ), mock.patch.object(
+            lark, "get_records", side_effect=fake_get
+        ), mock.patch.object(
+            lark, "update_records", side_effect=lark.LarkError("boom")
+        ):
+            result = main.apply_claims(self.CFG, self.ROWS, "ou_me")
+        self.assertEqual(result["ok"], 0)
+        self.assertEqual(
+            [row["record_id"] for row in result["failed"]], ["r1", "r2"]
+        )
+        self.assertTrue(all(row["kind"] == "unconfirmed" for row in result["failed"]))
+        self.assertEqual(result["written"], [])
+
 
 class RollbackTests(unittest.TestCase):
     """第 5 项：--record 粒度选择 + 预演逐条列出 record_id。"""
@@ -504,6 +594,16 @@ class RollbackTests(unittest.TestCase):
         self.assertEqual(code, 1)
         reader.assert_not_called()
         self.assertIn("r9", text)
+
+    def test_partial_missing_record_returns_nonzero(self):
+        # 部分 record_id 不在日志：能撤的照常撤，但退出码非 0 且列出缺失项
+        code, reader, text = self.run_rollback(
+            extra=["--record", "r1", "--record", "r9"]
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(reader.call_args[0][2], ["r1"])
+        self.assertIn("r9", text)
+        self.assertIn("r1", text)
 
     def test_yes_verifies_readback(self):
         tmp = tempfile.TemporaryDirectory()
