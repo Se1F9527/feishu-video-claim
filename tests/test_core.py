@@ -3,6 +3,7 @@
 运行：python -m unittest discover -s tests -v
 """
 
+import io
 import json
 import struct
 import sys
@@ -158,6 +159,18 @@ class ArgumentGuardTests(unittest.TestCase):
         self.assertIsNotNone(main.positive_problem("--count", 0))
         self.assertIsNotNone(main.positive_problem("--watch", -1))
 
+    def test_negative_max_is_an_error_not_unlimited(self):
+        # 负数不能静默当成「不限」，只有 0 才是
+        self.assertIsNone(main.max_seconds_problem(0))
+        self.assertIsNone(main.max_seconds_problem(None))
+        self.assertIn("不能为负", main.max_seconds_problem(-1) or "")
+
+    def test_claim_count_is_capped_by_config(self):
+        cfg = {"max_claims_per_run": 3}
+        self.assertEqual(main.effective_claim_count(cfg, 10), (3, True))
+        self.assertEqual(main.effective_claim_count(cfg, 2), (2, False))
+        self.assertEqual(main.effective_claim_count(cfg, None), (3, False))
+
     def test_effective_max_uses_config_then_flag(self):
         cfg = {"max_seconds": 10}
         self.assertEqual(main.effective_max_seconds(cfg, None), 10)
@@ -167,6 +180,133 @@ class ArgumentGuardTests(unittest.TestCase):
     def test_media_host_prefers_config(self):
         self.assertEqual(main.media_host({"media_host": "https://open.larksuite.com/"}), "https://open.larksuite.com")
         self.assertEqual(main.media_host({"media_host": ""}), media.DEFAULT_HOST)
+
+
+class ConfigNormalizeTests(unittest.TestCase):
+    """第 4 项：配置值的类型校验与强制转换。"""
+
+    def test_numeric_strings_are_coerced(self):
+        cfg = config.normalize({"max_claims_per_run": "10", "max_seconds": "12.5"})
+        self.assertEqual(cfg["max_claims_per_run"], 10)
+        self.assertIsInstance(cfg["max_claims_per_run"], int)
+        self.assertEqual(cfg["max_seconds"], 12.5)
+
+    def test_bad_number_falls_back_with_warning(self):
+        notes = []
+        cfg = config.normalize({"max_claims_per_run": "abc"}, notes)
+        self.assertEqual(cfg["max_claims_per_run"], config.DEFAULT_CONFIG["max_claims_per_run"])
+        self.assertEqual(len(notes), 1)
+        self.assertIn("max_claims_per_run", notes[0])
+
+    def test_non_positive_limit_falls_back(self):
+        cfg = config.normalize({"max_claims_per_run": 0})
+        self.assertEqual(cfg["max_claims_per_run"], config.DEFAULT_CONFIG["max_claims_per_run"])
+
+    def test_negative_seconds_clamped_to_zero(self):
+        notes = []
+        cfg = config.normalize({"max_seconds": -5}, notes)
+        self.assertEqual(cfg["max_seconds"], 0)
+        self.assertTrue(notes)
+
+    def test_text_values_are_stripped(self):
+        cfg = config.normalize({"claim_name": "  张三 ", "base_token": " bascnX "})
+        self.assertEqual(cfg["claim_name"], "张三")
+        self.assertEqual(cfg["base_token"], "bascnX")
+
+    def test_missing_and_unknown_keys(self):
+        cfg = config.normalize({"my_note": "x"})
+        self.assertEqual(cfg["my_note"], "x")
+        self.assertEqual(cfg["field_annotator"], config.DEFAULT_CONFIG["field_annotator"])
+
+    def test_non_object_config_is_replaced(self):
+        notes = []
+        cfg = config.normalize(["not", "a", "dict"], notes)
+        self.assertEqual(cfg["max_claims_per_run"], config.DEFAULT_CONFIG["max_claims_per_run"])
+        self.assertTrue(notes)
+
+
+class ConfigFileTests(unittest.TestCase):
+    """第 4 项：损坏配置给可读提示，配置文件原子写。"""
+
+    def test_corrupt_config_raises_readable_error(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "APP_DIR", Path(tmp)):
+            (Path(tmp) / "config.json").write_text("{oops", encoding="utf-8")
+            with self.assertRaises(config.ConfigError) as ctx:
+                config.load()
+        message = str(ctx.exception)
+        self.assertIn("config.json", message)
+        self.assertIn("init", message)
+
+    def test_load_coerces_saved_values(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "APP_DIR", Path(tmp)):
+            (Path(tmp) / "config.json").write_text(
+                json.dumps({"base_token": "b", "max_claims_per_run": "7"}), encoding="utf-8"
+            )
+            cfg = config.load()
+        self.assertEqual(cfg["max_claims_per_run"], 7)
+
+    def test_save_leaves_no_temp_file(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "APP_DIR", Path(tmp)):
+            path = config.save({"base_token": "b", "max_claims_per_run": 3})
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            leftovers = [
+                item.name
+                for item in Path(tmp).iterdir()
+                if item.is_file() and item.name != "config.json"
+            ]
+        self.assertEqual(saved["max_claims_per_run"], 3)
+        self.assertEqual(leftovers, [])
+
+
+class BlankRuleTests(unittest.TestCase):
+    """第 6 项：is_blank / guard_fields_for 是唯一的判空口径。"""
+
+    def test_is_blank(self):
+        self.assertTrue(main.is_blank(None))
+        self.assertTrue(main.is_blank(""))
+        self.assertTrue(main.is_blank("   "))
+        self.assertTrue(main.is_blank([]))
+        self.assertFalse(main.is_blank("张三"))
+        # 人员字段只回 id 时 cell_text 为空串，但确实已被占用
+        self.assertFalse(main.is_blank([{"id": "ou_other"}]))
+
+    def test_guard_fields(self):
+        cfg = {"field_annotator": "标注员", "field_time": "标注时间", "field_status": "标注状态"}
+        self.assertEqual(main.guard_fields_for(cfg), ["标注员", "标注时间", "标注状态"])
+        self.assertEqual(main.guard_fields_for(cfg, any_state=True), ["标注员"])
+        self.assertEqual(
+            main.guard_fields_for(
+                {"field_annotator": "标注员", "field_time": None, "field_status": ""}
+            ),
+            ["标注员"],
+        )
+
+
+class IdentityTests(unittest.TestCase):
+    """第 2 项：open_id 每次与当前账号比对，姓名只做提示性校验。"""
+
+    def test_open_id_refreshed_when_account_changed(self):
+        cfg = {"open_id": "ou_old", "claim_name": "我"}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(config, "APP_DIR", Path(tmp)):
+            state = main.sync_open_id(cfg, {"open_id": "ou_new", "name": "我"})
+            saved = json.loads((Path(tmp) / "config.json").read_text(encoding="utf-8"))
+        self.assertTrue(state["changed"])
+        self.assertEqual(state["open_id"], "ou_new")
+        self.assertEqual(saved["open_id"], "ou_new")
+
+    def test_open_id_kept_when_same(self):
+        state = main.sync_open_id({"open_id": "ou_me"}, {"open_id": "ou_me", "name": "我"})
+        self.assertFalse(state["changed"])
+
+    def test_missing_fetch_keeps_cached(self):
+        state = main.sync_open_id({"open_id": "ou_me"}, {})
+        self.assertEqual(state["open_id"], "ou_me")
+        self.assertFalse(state["changed"])
+
+    def test_claim_name_mismatch_is_only_a_note(self):
+        self.assertIsNotNone(main.claim_name_note({"claim_name": "小明"}, "李四"))
+        self.assertIsNone(main.claim_name_note({"claim_name": "李四"}, "李四"))
+        self.assertIsNone(main.claim_name_note({"claim_name": ""}, "李四"))
 
 
 class InitValidationTests(unittest.TestCase):
@@ -248,6 +388,141 @@ class ApplyClaimsTests(unittest.TestCase):
         updater.assert_not_called()
 
 
+class WriteFailureTests(unittest.TestCase):
+    """第 3 项：批量写入失败后补一次只读回读，区分已写入 / 未确认。"""
+
+    CFG = ApplyClaimsTests.CFG
+    ROWS = [
+        {"record_id": "r1", "label": "L1", "duration": 1.0},
+        {"record_id": "r2", "label": "L2", "duration": 2.0},
+    ]
+
+    def run_failure(self, after):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            config, "APP_DIR", Path(tmp)
+        ), mock.patch.object(
+            lark, "get_records", side_effect=[{"r1": {}, "r2": {}}, after]
+        ), mock.patch.object(
+            lark, "update_records", side_effect=lark.LarkError("boom")
+        ):
+            return main.apply_claims(self.CFG, self.ROWS, "ou_me")
+
+    def test_confirmed_and_unconfirmed_are_separated(self):
+        result = self.run_failure({"r1": {"标注员": [{"id": "ou_me"}]}, "r2": {}})
+        self.assertEqual(result["ok"], 1)
+        self.assertEqual([row["record_id"] for row in result["written"]], ["r1"])
+        self.assertEqual([row["record_id"] for row in result["failed"]], ["r2"])
+        self.assertEqual(result["failed"][0]["kind"], "unconfirmed")
+        self.assertTrue(result["batch_error"])
+
+    def test_all_unconfirmed_when_readback_empty(self):
+        result = self.run_failure({})
+        self.assertEqual(result["ok"], 0)
+        self.assertEqual(len(result["failed"]), 2)
+        self.assertTrue(all(row["kind"] == "unconfirmed" for row in result["failed"]))
+
+
+class RollbackTests(unittest.TestCase):
+    """第 5 项：--record 粒度选择 + 预演逐条列出 record_id。"""
+
+    LOG = (
+        '{"action": "claim", "record_id": "r1", "label": "任务1", "duration": 3.0}\n'
+        '{"action": "claim", "record_id": "r2", "label": "任务2", "duration": 4.0}\n'
+    )
+
+    def run_rollback(self, extra=None, records=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "config.json").write_text(
+            json.dumps(
+                {
+                    "base_token": "b",
+                    "table_id": "t",
+                    "field_annotator": "标注员",
+                    "claim_name": "我",
+                }
+            ),
+            encoding="utf-8",
+        )
+        log = root / "claim_20260101.log"
+        log.write_text(self.LOG, encoding="utf-8")
+        args = main.build_parser().parse_args(["rollback", "--log", str(log)] + (extra or []))
+        records = records if records is not None else {
+            "r1": {"标注员": [{"id": "ou_me"}]},
+            "r2": {"标注员": [{"id": "ou_me"}]},
+        }
+        out = io.StringIO()
+        with mock.patch.object(config, "APP_DIR", root), mock.patch.object(
+            lark, "current_user", return_value={"open_id": "ou_me", "name": "我"}
+        ), mock.patch.object(lark, "get_records", return_value=records) as reader, mock.patch(
+            "sys.stdout", out
+        ):
+            code = main.cmd_rollback(args)
+        return code, reader, out.getvalue()
+
+    def test_preview_lists_record_ids(self):
+        code, _, text = self.run_rollback()
+        self.assertEqual(code, 0)
+        self.assertIn("r1", text)
+        self.assertIn("r2", text)
+
+    def test_record_flag_narrows_scope(self):
+        code, reader, text = self.run_rollback(extra=["--record", "r1"])
+        self.assertEqual(code, 0)
+        self.assertEqual(reader.call_args[0][2], ["r1"])
+        self.assertIn("r1", text)
+        self.assertNotIn("r2", text)
+
+    def test_unknown_record_reports_and_stops(self):
+        code, reader, text = self.run_rollback(extra=["--record", "r9"])
+        self.assertEqual(code, 1)
+        reader.assert_not_called()
+        self.assertIn("r9", text)
+
+    def test_yes_verifies_readback(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "config.json").write_text(
+            json.dumps(
+                {
+                    "base_token": "b",
+                    "table_id": "t",
+                    "field_annotator": "标注员",
+                    "claim_name": "我",
+                }
+            ),
+            encoding="utf-8",
+        )
+        log = root / "claim_20260101.log"
+        log.write_text(
+            '{"action": "claim", "record_id": "r1", "label": "任务1", "duration": 3.0}\n',
+            encoding="utf-8",
+        )
+        args = main.build_parser().parse_args(["rollback", "--log", str(log), "--yes"])
+        reads = iter([{"r1": {"标注员": [{"id": "ou_me"}]}}, {"r1": {"标注员": []}}])
+        with mock.patch.object(config, "APP_DIR", root), mock.patch.object(
+            lark, "current_user", return_value={"open_id": "ou_me", "name": "我"}
+        ), mock.patch.object(
+            lark, "get_records", side_effect=lambda *a, **k: next(reads)
+        ), mock.patch.object(
+            lark, "update_records", return_value=None
+        ) as updater, mock.patch("sys.stdout", io.StringIO()):
+            code = main.cmd_rollback(args)
+
+        rollbacks = []
+        for item in (root / "data" / "logs").glob("claim_*.log"):
+            for line in item.read_text(encoding="utf-8").splitlines():
+                entry = json.loads(line)
+                if entry.get("action") == "rollback":
+                    rollbacks.append(entry)
+        self.assertEqual(code, 0)
+        updater.assert_called_once()
+        self.assertEqual([entry["record_id"] for entry in rollbacks], ["r1"])
+        self.assertTrue(rollbacks[0]["verified"])
+
+
 class CandidateFilterTests(unittest.TestCase):
     """行区间的本地筛选必须与 apply_claims 的占用口径一致。"""
 
@@ -289,6 +564,33 @@ class CandidateFilterTests(unittest.TestCase):
         ):
             candidates, _ = main.load_candidates(self.CFG, row_start=1, row_end=10)
         self.assertEqual([c["record_id"] for c in candidates], ["r2"])
+
+    def test_row_range_uses_same_guard_fields_as_claim(self):
+        # 标注员为空但标注时间已填：默认口径要跳过，--any-state 才放宽
+        rows = [
+            {
+                "record_id": "r3",
+                "fields": {
+                    "视频附件": [{"file_token": "f3", "name": "c.mp4", "size": 1024}],
+                    "标注员": [],
+                    "标注时间": "2026-12-01",
+                },
+            }
+        ]
+
+        def run(any_state):
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+                config, "APP_DIR", Path(tmp)
+            ), mock.patch.object(lark, "list_records", return_value=rows), mock.patch.object(
+                main, "measure_items", lambda *a, **k: None
+            ):
+                candidates, _ = main.load_candidates(
+                    self.CFG, any_state=any_state, row_start=1, row_end=10
+                )
+            return [c["record_id"] for c in candidates]
+
+        self.assertEqual(run(False), [])
+        self.assertEqual(run(True), ["r3"])
 
 
 

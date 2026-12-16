@@ -1,5 +1,36 @@
 # CHANGELOG
 
+## 0.7.8
+
+### 修复（按架构师建议 1–7 条）
+
+- **单轮写入条数是硬上限**：`claim` 实际写入 `min(--count, max_claims_per_run)`，
+  此前 `--count` 可以绕过配置上限；被截断时会先提示再按上限执行。`--max` / `--count` 传负值现在直接报错，
+  不再静默当成「不限」（只有 `--max 0` 表示不限）。
+- **`open_id` 可信度**：`resolve_open_id` 每次都和 `current_user()` 比对，不一致就刷新配置并提示
+  （换账号后不会再把旧 `open_id` 写进表）；`probe` 同步打印当前账号的 `open_id` 与姓名，
+  `claim_name` 与真实姓名不一致时给提示性校验，不阻断。
+- **批量写失败后的真实状态**：`apply_claims` 写入抛错时补一次只读 `get_records`，回读到本人 `open_id` 的
+  记为「已写入」（日志 `kind=confirmed_after_error`，可被 `rollback` 撤回），其余记为「未确认」
+  （日志 `kind=unconfirmed`）；`claim` 输出新增「状态未确认」块，明确提示去表里核对、不要直接重跑。
+- **配置健壮性**：`config.normalize` 增加字段类型校验与强制转换（`"10"` → `10`，非数字/非正数退回默认值并提示，
+  负数 `max_seconds` 按 0 处理）；`config.json` 不是合法 JSON 时抛可读的 `ConfigError`（含路径与修复建议），
+  由 `main` 统一打印后退出；配置文件与时长缓存改为原子写（临时文件 + `os.replace`）。
+- **`rollback` 增强**：撤回后回读确认（未读回空的列为「未确认」，日志记 `verified=false`）；
+  新增 `--record <record_id>`（可重复）按单条或多条撤回；预演逐条列出 `标签｜record_id｜时长`。
+- **判空口径统一**：抽出 `is_blank(cell)` 与 `guard_fields_for(cfg, any_state)` 两个单点，
+  合并 `apply_claims` 写前复核、行区间本地筛选、`rollback` 归属判定三处判空，
+  服务端 `conditions` 与写前 `guard_fields` 同源，避免「列表里有、写入时又说被占用」。
+- **文档一致性**：SKILL 的 `max_claims_per_run` 承诺改为 `min` 语义；参数表补 `init --limit`、
+  `rollback --record`，`--limit` 按动作分别说明；`config.example.json` 补 `media_host` 与 `max_seconds`；
+  SKILL / README 记录 `FEISHU_VIDEO_CLAIM_HOME`；README 补「probe 输出什么」（字段名｜类型｜field_id）
+  并明确「probe 只验证读权限，写权限要到 `claim --yes` 才暴露」；`claim` 结果汇报格式同步新增未确认块。
+
+### 测试
+
+- 新增配置类型转换 / 损坏配置 / 原子写、统一判空口径、条数上限、`open_id` 比对、
+  批量写失败回读、`rollback --record` 等单测（37 → 61 个）。
+
 ## 0.7.7
 
 ### 改进

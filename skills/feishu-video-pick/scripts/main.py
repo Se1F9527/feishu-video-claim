@@ -108,16 +108,64 @@ def row_range_problem(row_start: int | None, row_end: int | None) -> str | None:
     return None
 
 
-def resolve_open_id(cfg: dict) -> str:
-    """取当前用户的 open_id；首次取到后写回配置，后续不再调接口。"""
-    open_id = str(cfg.get("open_id") or "").strip()
-    if open_id:
-        return open_id
-    fetched = lark.current_user().get("open_id", "")
-    if fetched:
+def resolve_open_id(cfg: dict, announce: bool = True) -> str:
+    """取当前用户的 open_id，并与配置缓存比对；不一致就刷新并提示。
+
+    每次都问一次接口（一次调用），避免换了账号还拿旧 open_id 把别人写进去；
+    接口暂时取不到时退回配置里的值，保证只读动作不会因此卡住。
+    """
+    cached = str(cfg.get("open_id") or "").strip()
+    try:
+        info = lark.current_user()
+    except lark.LarkError as exc:
+        if cached:
+            if announce:
+                say(f"提醒：暂时取不到当前账号（{lark.brief_error(exc)}），沿用配置里的 open_id {cached}。")
+            return cached
+        raise
+    state = sync_open_id(cfg, info)
+    if announce and state["changed"]:
+        if state["cached"]:
+            say(
+                f"提醒：配置里的 open_id 与当前飞书账号不一致，已更新为 {state['open_id']}"
+                "（可能换了账号登录）。"
+            )
+        else:
+            say(f"已记录当前飞书账号 open_id：{state['open_id']}")
+    if announce:
+        note = claim_name_note(cfg, state["name"])
+        if note:
+            say(f"提醒：{note}")
+    return state["open_id"]
+
+
+def sync_open_id(cfg: dict, info: dict) -> dict:
+    """把 current_user() 的结果与配置缓存对齐，返回比对结果。
+
+    ``changed`` 表示缓存需要刷新（已顺手 save）；``cached`` 是刷新前的值，
+    方便调用方区分「首次记录」和「换了账号」。
+    """
+    cached = str(cfg.get("open_id") or "").strip()
+    fetched = str(info.get("open_id") or "").strip()
+    name = str(info.get("name") or "").strip()
+    if not fetched:
+        return {"open_id": cached, "name": name, "cached": cached, "changed": False}
+    changed = fetched != cached
+    if changed:
         cfg["open_id"] = fetched
         config.save(cfg)
-    return fetched
+    return {"open_id": fetched, "name": name, "cached": cached, "changed": changed}
+
+
+def claim_name_note(cfg: dict, actual_name: str) -> str | None:
+    """配置姓名与飞书账号姓名不一致时给一句提醒（只提示，不阻断）。"""
+    claim = str(cfg.get("claim_name") or "").strip()
+    if claim and actual_name and claim != actual_name:
+        return (
+            f"配置里的姓名「{claim}」与当前飞书账号「{actual_name}」不一致；"
+            "写入的是人员字段（按 open_id），姓名只用于显示，请确认没有换错账号。"
+        )
+    return None
 
 
 def media_host(cfg: dict) -> str:
@@ -143,13 +191,61 @@ def positive_problem(label: str, value: int | None) -> str | None:
     return None
 
 
+def max_seconds_problem(value: float | None) -> str | None:
+    """--max 只允许 >= 0；负数报错，不要静默当成「不限」。"""
+    if value is not None and value < 0:
+        return f"--max 不能为负，你给的是 {value:g}（0 表示不限）"
+    return None
+
+
+def effective_claim_count(cfg: dict, requested: int | None) -> tuple[int, bool]:
+    """本轮实际写入条数：--count 与配置上限取较小值。
+
+    返回 (条数, 是否被 max_claims_per_run 截断)。
+    """
+    cap = int(cfg["max_claims_per_run"])
+    if requested is None:
+        return cap, False
+    return min(requested, cap), requested > cap
+
+
+def person_ids(value) -> set[str]:
+    """人员字段里的 open_id 集合（回读偶尔只给 id、不给显示名）。"""
+    items = value if isinstance(value, list) else [value]
+    return {
+        str(item.get("id"))
+        for item in items
+        if isinstance(item, dict) and item.get("id")
+    }
+
+
 def has_person_id(value) -> bool:
     """人员字段是否已填人（回读偶尔只给 id、不给显示名）。
 
     注意：cell_text 对只有 id 的人员值会返回空串，所以判空不能只看文本。
     """
-    items = value if isinstance(value, list) else [value]
-    return any(isinstance(item, dict) and item.get("id") for item in items)
+    return bool(person_ids(value))
+
+
+def is_blank(cell) -> bool:
+    """单元格是否为空：文本为空且不含人员 id。
+
+    判空只有这一个口径：apply_claims 的写前复核、行区间的本地筛选、
+    rollback 的归属判定都走这里，避免三处各写一份后慢慢漂移。
+    """
+    return not (lark.cell_text(cell) or has_person_id(cell))
+
+
+def guard_fields_for(cfg: dict, any_state: bool = False) -> list[str]:
+    """判空要看哪些列：默认「标注员/标注时间/标注状态」，any_state 只看标注员。
+
+    服务端筛选条件（conditions）与写前复核（guard_fields）都从这里取，
+    保证「列表里出现的行」和「允许写入的行」是同一个口径。
+    """
+    fields = [cfg["field_annotator"]]
+    if not any_state:
+        fields += [name for name in (cfg.get("field_time"), cfg.get("field_status")) if name]
+    return fields
 
 
 # --------------------------------------------------------------------------- init
@@ -166,6 +262,10 @@ def cmd_init(args: argparse.Namespace) -> int:
     不做交互式提问：这个动作通常由 AI 代跑，没有可输入的终端，缺参数时直接给出可复制的命令。
     """
     cfg = config.load()
+    problem = max_seconds_problem(args.max_seconds) or positive_problem("--limit", args.limit)
+    if problem:
+        say(problem)
+        return 1
     if args.url or not (cfg.get("base_token") and cfg.get("table_id")):
         if not args.url:
             say("还没有配置表格。首次配置需要提供表格地址，例如：")
@@ -370,13 +470,22 @@ def cmd_probe(args: argparse.Namespace) -> int:
         say("  影响：durations / claim 读不出时长（会提示缺少访问令牌）。")
         say("  处理：在 Trae 里启用「飞书 / Lark」插件并完成授权后重试。")
 
-    open_id = str(cfg.get("open_id") or "").strip()
-    if not open_id:
-        try:
-            open_id = resolve_open_id(cfg)
-        except lark.LarkError as exc:
-            say(f"取当前用户 open_id 失败：{lark.brief_error(exc)}")
-    say(f"当前用户 open_id：{open_id or '（取不到，claim 需要它来写入人员字段）'}")
+    info: dict = {}
+    try:
+        info = lark.current_user()
+    except lark.LarkError as exc:
+        say(f"取当前用户 open_id 失败：{lark.brief_error(exc)}")
+    state = sync_open_id(cfg, info)
+    say(f"当前用户 open_id：{state['open_id'] or '（取不到，claim 需要它来写入人员字段）'}")
+    if state["name"]:
+        say(f"当前用户姓名：{state['name']}")
+    if state["changed"]:
+        say("  配置里的 open_id 与当前账号不一致，已刷新保存（换了账号时以此为准）。")
+    elif state["cached"] and state["open_id"]:
+        say("  与配置里缓存的 open_id 一致。")
+    name_note = claim_name_note(cfg, state["name"])
+    if name_note:
+        say(f"提醒：{name_note}")
     cache = config.load_cache()
     say(f"时长缓存：{len(cache)} 条")
     say(f"媒体接口域名：{media_host(cfg)}")
@@ -415,15 +524,21 @@ def cmd_claim(args: argparse.Namespace) -> int:
         say(f"配置不完整，缺少：{', '.join(config.missing_required(cfg))}")
         return 1
 
-    count = args.count if args.count is not None else cfg["max_claims_per_run"]
+    count, capped = effective_claim_count(cfg, args.count)
     problem = (
         row_range_problem(args.row_start, args.row_end)
-        or positive_problem("--count", count)
+        or max_seconds_problem(args.max_seconds)
+        or positive_problem("--count", args.count)
         or positive_problem("--watch", args.watch)
     )
     if problem:
         say(problem)
         return 1
+    if capped:
+        say(
+            f"提醒：单轮上限 {int(cfg['max_claims_per_run'])} 条（max_claims_per_run），"
+            f"本次按上限处理（你要求 {args.count} 条）；要调整上限用 init --limit N。"
+        )
 
     max_seconds = effective_max_seconds(cfg, args.max_seconds)
     limit_text = f"≤ {max_seconds:g}s" if max_seconds else "不限时长"
@@ -483,6 +598,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
         occupied = [row for row in result["skipped"] if row.get("kind") == "occupied"]
         unreadable = [row for row in result["skipped"] if row.get("kind") != "occupied"]
         conflicts = [row for row in result["failed"] if row.get("kind") == "conflict"]
+        unconfirmed = [row for row in result["failed"] if row.get("kind") == "unconfirmed"]
         others = [row for row in result["failed"] if row.get("kind") != "conflict"]
         say("")
         say(
@@ -495,6 +611,8 @@ def cmd_claim(args: argparse.Namespace) -> int:
             say(f"== 已写入（{result['ok']} 条）==")
             for row in result["written"]:
                 say(f"  {row['label']}：{row['duration']}s")
+            if result.get("batch_error"):
+                say("  说明：批量写入接口报错，以上是事后回读确认已写入的条目。")
         if result["skipped"] or result["failed"]:
             say("")
             say("== 没写进去 ==")
@@ -521,6 +639,16 @@ def cmd_claim(args: argparse.Namespace) -> int:
         if occupied:
             say("")
             say(f"  提示：{len(occupied)} 条是被别人先认领（写前复核就发现），不是写入失败。")
+        # 批量写入整体失败时，回读也看不到名字的行：既不能说成功，也不能说没写
+        if unconfirmed:
+            say("")
+            say(f"== 状态未确认（{len(unconfirmed)} 条）==")
+            for row in unconfirmed:
+                say(f"  {row['label']}｜{row['record_id']}")
+            say(
+                "  说明：批量写入接口报错，回读也没看到你的名字——可能没写进去，也可能还没生效。"
+                "请到表里核对这几行再决定是否重跑，不要直接重跑 claim（可能重复写入）。"
+            )
         say(f"日志：{result['log']}")
 
         if not args.watch:
@@ -534,12 +662,11 @@ def apply_claims(cfg: dict, chosen: list[dict], open_id: str, any_state: bool = 
     base_token, table_id = cfg["base_token"], cfg["table_id"]
     field = cfg["field_annotator"]
     name = cfg["claim_name"]
-    # 与筛选口径保持一致：放宽为 any_state 时，只要求标注员为空
-    guard_fields = [field]
-    if not any_state:
-        guard_fields += [f for f in (cfg.get("field_time"), cfg.get("field_status")) if f]
+    # 与筛选口径保持一致：两处都从 guard_fields_for 取，避免「列表里有、写入时又说占用」
+    guard_fields = guard_fields_for(cfg, any_state)
 
     current = lark.get_records(base_token, table_id, [row["record_id"] for row in chosen], guard_fields)
+    by_id = {row["record_id"]: row for row in chosen}
 
     updates: dict[str, dict] = {}
     skipped: list[dict] = []
@@ -563,10 +690,8 @@ def apply_claims(cfg: dict, chosen: list[dict], open_id: str, any_state: bool = 
         # 复核口径与筛选一致（默认三字段、any_state 只看标注员）：任一非空都视为已被处理
         occupied = []
         for key in guard_fields:
-            value = cells.get(key)
-            text = lark.cell_text(value)
-            if text or has_person_id(value):
-                occupied.append(f"{key}={text or '已填写'}")
+            if not is_blank(cells.get(key)):
+                occupied.append(f"{key}={lark.cell_text(cells.get(key)) or '已填写'}")
         if occupied:
             reason = "已被占用：" + "／".join(occupied)
             skipped.append({**row, "kind": "occupied", "reason": reason})
@@ -585,41 +710,67 @@ def apply_claims(cfg: dict, chosen: list[dict], open_id: str, any_state: bool = 
         updates[row["record_id"]] = {field: [{"id": open_id}]}
 
     failed: list[dict] = []
+    ok_count = 0
+    written: list[dict] = []
     if updates:
         try:
             lark.update_records(base_token, table_id, updates)
         except lark.LarkError as exc:
-            say(f"批量写入失败：{lark.brief_error(exc)}")
-            failed = [
-                {**row, "kind": "write_error", "reason": "批量写入失败"}
-                for row in chosen
-                if row["record_id"] in updates
-            ]
-            for row in failed:
-                # 批量接口整体失败时无法确定哪些已落库，记下来供事后核对
-                log_event(
-                    {
-                        "ts": now_iso(),
-                        "action": "fail",
-                        "kind": "write_error",
-                        "record_id": row["record_id"],
-                        "label": row["label"],
-                        "duration": row["duration"],
-                        "name": name,
-                        "reason": "批量写入失败，是否落库未确认",
-                    }
-                )
+            brief = lark.brief_error(exc)
+            say(f"批量写入失败：{brief}")
+            # 批量接口整体失败时不知道哪些已落库，补一次只读回读再下结论：
+            # 回读到本人 open_id 的记为「已写入」，其余记为「未确认」
+            after: dict[str, dict] = {}
+            try:
+                after = lark.get_records(base_token, table_id, list(updates), [field])
+            except lark.LarkError as read_exc:
+                say(f"回读也失败（{lark.brief_error(read_exc)}），以下记录状态全部未确认。")
+            for record_id in updates:
+                row = by_id[record_id]
+                if open_id in person_ids((after.get(record_id) or {}).get(field)):
+                    ok_count += 1
+                    written.append(row)
+                    log_event(
+                        {
+                            "ts": now_iso(),
+                            "action": "claim",
+                            "kind": "confirmed_after_error",
+                            "record_id": record_id,
+                            "label": row["label"],
+                            "duration": row["duration"],
+                            "name": name,
+                            "open_id": open_id,
+                            "verified": True,
+                            "note": "批量写入接口报错，但回读确认已写入",
+                        }
+                    )
+                else:
+                    failed.append(
+                        {**row, "kind": "unconfirmed", "reason": "批量写入失败，回读未确认"}
+                    )
+                    log_event(
+                        {
+                            "ts": now_iso(),
+                            "action": "fail",
+                            "kind": "unconfirmed",
+                            "record_id": record_id,
+                            "label": row["label"],
+                            "duration": row["duration"],
+                            "name": name,
+                            "reason": "批量写入失败，回读未确认",
+                        }
+                    )
             return {
-                "ok": 0,
-                "written": [],
+                "ok": ok_count,
+                "written": written,
                 "skipped": skipped,
                 "failed": failed,
                 "log": config.ensure_dirs()["logs"] / f"claim_{today()}.log",
+                "batch_error": brief,
             }
 
     # 多维表格的更新是异步生效的，立即回读会拿到旧值，这里轮询确认
     verified: dict[str, dict] = {}
-    written: list[dict] = []
     pending = list(updates)
     for attempt in range(6):
         if not pending:
@@ -629,26 +780,15 @@ def apply_claims(cfg: dict, chosen: list[dict], open_id: str, any_state: bool = 
         page = lark.get_records(base_token, table_id, pending, [field])
         for record_id in list(pending):
             raw = (page.get(record_id) or {}).get(field)
-            ids = {
-                str(item.get("id"))
-                for item in (raw if isinstance(raw, list) else [])
-                if isinstance(item, dict) and item.get("id")
-            }
-            if ids:
+            if person_ids(raw):
                 # 只要回读到具体的人，就说明写入了（是自己还是别人在下面判定）
                 verified[record_id] = page[record_id]
                 pending.remove(record_id)
 
-    ok_count = 0
-    by_id = {row["record_id"]: row for row in chosen}
     for record_id in updates:
         row = by_id[record_id]
         raw = (verified.get(record_id) or {}).get(field)
-        actual_ids = {
-            str(item.get("id"))
-            for item in (raw if isinstance(raw, list) else [])
-            if isinstance(item, dict) and item.get("id")
-        }
+        actual_ids = person_ids(raw)
         if open_id in actual_ids:
             ok_count += 1
             written.append(row)
@@ -666,7 +806,7 @@ def apply_claims(cfg: dict, chosen: list[dict], open_id: str, any_state: bool = 
             )
         else:
             # 回读里有别人 → 撞车；完全为空 → 异步还没生效或写入被拒
-            conflict = bool(actual_ids)
+            conflict = not is_blank(raw)
             actual = lark.cell_text(raw) or ("他人" if conflict else "（空）")
             reason = f"回读不一致：{actual}" if conflict else "写入后仍未生效（回读为空）"
             failed.append(
@@ -725,7 +865,18 @@ def cmd_rollback(args: argparse.Namespace) -> int:
         if entry.get("action") == "claim":
             entries.append(entry)
 
+    wanted = [str(item).strip() for item in (args.records or []) if str(item).strip()]
+    if wanted:
+        known = {entry["record_id"] for entry in entries}
+        missing = [record_id for record_id in dict.fromkeys(wanted) if record_id not in known]
+        entries = [entry for entry in entries if entry["record_id"] in set(wanted)]
+        if missing:
+            say(f"日志 {path.name} 里没有这些记录：{', '.join(missing)}")
+        say(f"已按 --record 收窄到 {len(entries)} 条。")
+
     if not entries:
+        if wanted:
+            return 1
         say(f"{path.name} 里没有认领记录，无需撤回。")
         others = [
             item.name
@@ -750,46 +901,86 @@ def cmd_rollback(args: argparse.Namespace) -> int:
     keep: list[dict] = []
     for entry in entries:
         raw = (current.get(entry["record_id"]) or {}).get(field)
-        ids = {
-            str(item.get("id"))
-            for item in (raw if isinstance(raw, list) else [])
-            if isinstance(item, dict) and item.get("id")
-        }
-        mine = bool(open_id) and open_id in ids
-        if mine:
+        if is_blank(raw):
+            keep.append({**entry, "actual": ""})
+        elif open_id and open_id in person_ids(raw):
             updates[entry["record_id"]] = {field: None}
         else:
             # 人员字段可能只回 id 不回名字：cell_text 为空但确实被占用
-            actual = lark.cell_text(raw) or ("他人" if has_person_id(raw) else "（空）")
-            keep.append({**entry, "actual": actual})
+            keep.append({**entry, "actual": lark.cell_text(raw) or "他人"})
 
     for row in keep:
-        actual = row.get("actual") or "（空）"
-        if actual == "（空）":
-            say(f"  跳过 {row.get('label') or row['record_id']}：当前为空，无需撤回")
+        label = row.get("label") or row["record_id"]
+        actual = row.get("actual") or ""
+        if not actual:
+            say(f"  跳过 {label}：当前为空，无需撤回")
         else:
-            say(f"  保留 {row.get('label') or row['record_id']}：当前值「{actual}」不是你的账号")
+            say(f"  保留 {label}：当前值「{actual}」不是你的账号")
 
     if not updates:
         say("没有可撤回的记录。")
         return 0
 
     say(f"可撤回：{len(updates)} 条")
+    entry_by_id = {entry["record_id"]: entry for entry in entries}
+    for record_id in updates:
+        entry = entry_by_id.get(record_id) or {}
+        duration = entry.get("duration")
+        tail = f"｜{duration}s" if duration is not None else ""
+        say(f"  {entry.get('label') or record_id}｜{record_id}{tail}")
     if not args.yes:
         say("预演结束：加 --yes 执行撤回。")
         return 0
 
     lark.update_records(cfg["base_token"], cfg["table_id"], updates)
-    for record_id in updates:
+
+    # 撤回也要回读确认：更新是异步生效的，没读回空就不能说「已撤回」
+    pending = list(updates)
+    for attempt in range(6):
+        if not pending:
+            break
+        if attempt:
+            time.sleep(2.5)
+        page = lark.get_records(cfg["base_token"], cfg["table_id"], pending, [field])
+        for record_id in list(pending):
+            # 必须确认读到了这一行，才敢判定它已清空
+            if record_id in page and is_blank(page[record_id].get(field)):
+                pending.remove(record_id)
+
+    cleared = [record_id for record_id in updates if record_id not in pending]
+    doubtful = list(pending)
+    labels = {
+        record_id: (entry_by_id.get(record_id) or {}).get("label") or record_id
+        for record_id in updates
+    }
+    for record_id in cleared:
         log_event(
             {
                 "ts": now_iso(),
                 "action": "rollback",
                 "record_id": record_id,
                 "name": name,
+                "verified": True,
             }
         )
-    say(f"已撤回 {len(updates)} 条。")
+    for record_id in doubtful:
+        log_event(
+            {
+                "ts": now_iso(),
+                "action": "rollback",
+                "record_id": record_id,
+                "name": name,
+                "verified": False,
+                "reason": "回读仍不是空，是否生效未确认",
+            }
+        )
+
+    say(f"已撤回 {len(cleared)} 条。")
+    if doubtful:
+        say(f"有 {len(doubtful)} 条回读仍不是空，可能还没生效：")
+        for record_id in doubtful:
+            say(f"  {labels.get(record_id, record_id)}｜{record_id}")
+        say("  请稍候到表里核对，确认后再决定是否重跑 rollback（日志里 verified=false）。")
     return 0
 
 
@@ -855,12 +1046,9 @@ def load_candidates(
     status_field = cfg.get("field_status")
     id_field = cfg.get("field_id") or ""
 
-    conditions = [[annotator, "empty"]]
-    if not any_state:
-        if time_field:
-            conditions.append([time_field, "empty"])
-        if status_field:
-            conditions.append([status_field, "empty"])
+    # 服务端筛选与写前复核共用同一份字段清单，避免两处口径不一致
+    guard = guard_fields_for(cfg, any_state)
+    conditions = [[name, "empty"] for name in guard]
 
     wanted = [cfg["field_video"], annotator]
     for extra in (id_field, time_field, status_field):
@@ -883,15 +1071,9 @@ def load_candidates(
         rows = []
         for row in window:
             fields = row["fields"]
-            annotator_value = fields.get(annotator)
-            # 人员字段可能只回 id 不回名字（cell_text 为空串），必须按 id 判占用
-            if lark.cell_text(annotator_value) or has_person_id(annotator_value):
+            # 判空统一走 is_blank：人员字段只回 id 时 cell_text 为空串，但确实已被占用
+            if any(not is_blank(fields.get(name)) for name in guard):
                 continue
-            if not any_state:
-                if time_field and lark.cell_text(fields.get(time_field)):
-                    continue
-                if status_field and lark.cell_text(fields.get(status_field)):
-                    continue
             rows.append(row)
     else:
         rows = lark.list_records(
@@ -960,7 +1142,11 @@ def cmd_durations(args: argparse.Namespace) -> int:
         return 1
 
     condition_text = "标注员为空" if args.any_state else "标注员/标注时间/标注状态都为空"
-    problem = row_range_problem(args.row_start, args.row_end) or positive_problem("--limit", args.limit)
+    problem = (
+        row_range_problem(args.row_start, args.row_end)
+        or max_seconds_problem(args.max_seconds)
+        or positive_problem("--limit", args.limit)
+    )
     if problem:
         say(problem)
         return 1
@@ -1070,6 +1256,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     rollback = sub.add_parser("rollback", help="按日志撤回自己写过的内容")
     rollback.add_argument("--log", help="日志路径，默认取最新一份")
+    rollback.add_argument(
+        "--record",
+        dest="records",
+        action="append",
+        metavar="RECORD_ID",
+        help="只撤回指定记录，可重复多次（默认整份日志）",
+    )
     rollback.add_argument("--yes", action="store_true", help="真正撤回（不加则只预演）")
     rollback.set_defaults(func=cmd_rollback)
 
@@ -1082,6 +1275,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
+    except config.ConfigError as exc:
+        say(str(exc))
+        return 1
     except lark.LarkError as exc:
         say(f"调用飞书接口失败：{lark.brief_error(exc)}")
         return 1

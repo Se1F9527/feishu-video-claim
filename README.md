@@ -14,7 +14,7 @@
 | `probe` | 字段与授权体检，打印真实字段清单 | 否 |
 | **`durations`** | **列出三字段全空的记录并测时长（不下载视频）** | 否 |
 | `claim` | 按时长取前 N 条写入标注员，默认只预演 | 需 `--yes` |
-| `rollback` | 按日志撤回本人写入，只清「当前值仍是你」的格子 | 需 `--yes` |
+| `rollback` | 按日志撤回本人写入（可 `--record` 指定单条），只清「当前值仍是你」的格子，撤回后回读确认 | 需 `--yes` |
 
 ## 时长怎么测（不下载视频）
 
@@ -191,12 +191,14 @@ https://xxx.feishu.cn/base/bascnxxxxxxxxx?table=tblxxxxxxxx
 
 ```bash
 python $SKILL init --max 10     # 以后 claim/durations 默认只考虑 10 秒以内（0 表示不限）
+python $SKILL init --limit 5    # 以后每轮最多写 5 条（claim 的 --count 超过它就按 5 条执行）
 python $SKILL init --host https://open.larksuite.com   # Lark 国际版媒体域名
 ```
 
 注意：知识库链接（`/wiki/`）里没有 `base_token`，`init` 会明确报错，请复制 `/base/` 开头的地址。
 
-生成的文件在 `~/.feishu-video-claim/config.json`：
+生成的文件在 `~/.feishu-video-claim/config.json`（根目录可用环境变量 `FEISHU_VIDEO_CLAIM_HOME` 覆盖，
+配置、日志、缓存、报表都跟着走）：
 
 ```json
 {
@@ -217,6 +219,27 @@ python $SKILL init --host https://open.larksuite.com   # Lark 国际版媒体域
 
 `max_seconds` 是 `claim` / `durations` 的默认时长上限，`0` 表示不限；命令行 `--max` 覆盖它。
 `media_host` 留空时用 `https://open.feishu.cn`，Lark 国际版填 `https://open.larksuite.com`。
+`max_claims_per_run` 是单轮写入的硬上限：`claim` 实际只写 `min(--count, max_claims_per_run)` 条，
+超过时会先提示、再按上限执行。
+
+手改配置也不容易踩坑：`"max_claims_per_run": "10"` 这类字符串会转成数字，非数字或非正数退回默认值并给提醒；
+`config.json` 不是合法 JSON 时只打印一句可读提示（含文件路径）后退出，不会抛 traceback。
+配置与时长缓存都是原子写（临时文件 + rename），写到一半中断不会留下坏 JSON。
+`open_id` 每次运行都会与当前授权账号比对，换账号后自动刷新并提示；`claim_name` 与账号姓名不一致时只提醒、不阻断。
+
+### 体检输出什么（probe）
+
+`probe` 是只读体检，确认「字段找得到 + 授权能读」：
+
+- lark-cli 路径、授权状态（凭证由宿主托管时显示「由宿主托管」）、媒体令牌「已注入 / 未注入」；
+- 字段清单，每行是 `名称｜类型｜field_id`，类型用飞书字段类型的中文名（附件 / 人员 / 日期 / 单选 …），
+  并标出 `<- 视频列`、`<- 标注者列`；
+- 当前账号的 `open_id` 与姓名（与配置不一致会自动刷新保存）；`claim_name` 对不上只提醒；
+- 样本记录条数、附件数与标注者取值。
+
+注意：`probe` 只验证**读**权限（`base:field:read`、`base:record:read`）。写权限
+（`base:record:update`）要等 `claim --yes` 才会暴露，所以「体检通过」不等于一定能写入；
+要确认写权限，用 `claim --count 1` 预演后再 `--yes` 试一条最稳。
 
 ## 用法
 
@@ -242,8 +265,9 @@ python $SKILL claim --count 5                 # 预演：列前 5 条，不写�
 python $SKILL claim --count 5 --yes           # 确认写入
 python $SKILL claim --count 3 --max 10 --yes  # 只拿 10 秒内的前 3 条
 python $SKILL claim --count 5 --row-start 100 --row-end 5000 --max 10   # 只在第 100–5000 行里挑
-python $SKILL rollback                        # 预演撤回
+python $SKILL rollback                        # 预演撤回（逐条列出 label｜record_id｜时长）
 python $SKILL rollback --yes
+python $SKILL rollback --record recXXXX --yes # 只撤回指定记录，可重复 --record 选多条
 ```
 
 Windows PowerShell 下把 `$SKILL` 换成完整路径并加引号，例如
@@ -268,7 +292,8 @@ python $SKILL claim --count 3 --row-start 100 --row-end 5000 --max 10 --yes  # �
 
 ### 写入结果长什么样
 
-`claim --yes` 结束后固定分三块输出：总览、**已写入**逐条、**没写进去**逐条（附原因）。
+`claim --yes` 结束后固定分三块输出：总览、**已写入**逐条、**没写进去**逐条（附原因）；
+批量写入接口整体报错时会再多一块「状态未确认」。
 
 ```
 成功 3 条｜跳过 2 条（已被占用 2、读不到 0）｜失败 0 条（撞车 0、其他 0）
@@ -292,15 +317,43 @@ python $SKILL claim --count 3 --row-start 100 --row-end 5000 --max 10 --yes  # �
 - **不会自动补位**：原计划 5 条、2 条写不进去，就只写 3 条，不会拿第 6、7 短的凑数；
 - 预演（不加 `--yes`）只打印「待写入清单」，那只是当时快照，不代表写入结果。
 
+批量写入接口整体报错时会多一块「状态未确认」：脚本补一次只读回读，回读看到你的 `open_id` 的进「已写入」，
+看不到的列进「状态未确认」并给出 `record_id`——这类行可能没写进去，也可能还没生效，请到表里核对后
+再决定是否重跑，**不要直接重跑 `claim`**（可能重复写入）。
+
+```
+批量写入失败：lark-cli 失败：base +record-batch-update｜…
+
+成功 1 条｜跳过 0 条（已被占用 0、读不到 0）｜失败 2 条（撞车 0、其他 2）
+
+== 已写入（1 条）==
+  任务A：3.67s
+  说明：批量写入接口报错，以上是事后回读确认已写入的条目。
+
+== 没写进去 ==
+  任务B：批量写入失败，回读未确认
+  任务C：批量写入失败，回读未确认
+  本次实际写入 1 条（原计划 3 条），没有自动换人补位；想换别的条目就重新跑 durations / claim。
+
+== 状态未确认（2 条）==
+  任务B｜recXXXX
+  任务C｜recYYYY
+  说明：批量写入接口报错，回读也没看到你的名字——可能没写进去，也可能还没生效。
+```
+
 ## 安全设计
 
 - 只处理「标注员 / 标注时间 / 标注状态」全空的记录（`--any-state` 时只看标注员），任一非空即跳过；
+  服务端筛选、行区间本地筛选、写前复核共用同一个判空口径（`is_blank`：文本为空且不含人员 id）；
 - 写入前重新回读该行字段，已有值就跳过，尽量不覆盖同事已填的内容；
 - 写入后轮询回读（最多 6 次），按 `open_id` 确认已归属本人，否则记为失败；
-- 写入的是**人员字段** `[{"id": "<open_id>"}]`，不会写错人名；
-- 单轮写入条数受 `--count` / `max_claims_per_run` 限制，`--count`、`--watch` 必须是正整数；
+- 写入的是**人员字段** `[{"id": "<open_id>"}]`，不会写错人名；`open_id` 每次与当前账号比对，换账号自动刷新；
+- 单轮写入条数 = `min(--count, max_claims_per_run)`（上限默认 10，`init --limit` 调整）：
+  `--count`、`--watch`、`--limit` 必须是正整数，`--max` 不能为负（`0` 才表示不限）；
+- 批量写入失败时补一次只读回读，区分「已写入 / 未确认」，不把未知当成功；
 - 写表默认只预演，必须显式 `--yes`；
-- 日志为 JSONL，`rollback` 只清「当前值仍是本人」的单元格。
+- 日志为 JSONL，`rollback` 只清「当前值仍是本人」的单元格，撤回后同样回读确认，
+  并可用 `--record` 精确到单条或多条。
 
 写入结果逐条可见：成功的进「已写入」、失败的进「没写进去」，并按**已被占用**（写前发现有人先抢）、
 **读不到**、**撞车**（写后回读发现被改成别人）、**其他失败**分类统计。出现撞车时单独打印「撞车提示」，
@@ -312,8 +365,9 @@ python $SKILL claim --count 3 --row-start 100 --row-end 5000 --max 10 --yes  # �
 
 ## 隐私
 
-仓库里不含任何表格 ID、人名、凭证。真实配置与运行数据都在 `~/.feishu-video-claim/`，
-已被 `.gitignore` 兜住。授权凭证由 `lark-cli` 本地保管，本工具不读取也不保存 App Secret。
+仓库里不含任何表格 ID、人名、凭证。真实配置与运行数据都在 `~/.feishu-video-claim/`
+（可用环境变量 `FEISHU_VIDEO_CLAIM_HOME` 指到别处），已被 `.gitignore` 兜住。
+授权凭证由 `lark-cli` 本地保管，本工具不读取也不保存 App Secret。
 
 ## 目录结构
 
@@ -342,7 +396,8 @@ config.example.json               配置模板
 python -m unittest discover -s tests
 ```
 
-覆盖 `mvhd` 解析（Range 方案的核心）、表格地址解析、分页与去重、按记录回读、单元格取值规范化。
+覆盖 `mvhd` 解析（Range 方案的核心）、表格地址解析、分页与去重、按记录回读、单元格取值规范化，
+以及配置类型转换与损坏兜底、统一判空口径、单轮写入条数上限。
 
 ## License
 
